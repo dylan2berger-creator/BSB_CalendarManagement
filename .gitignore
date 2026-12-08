@@ -1,0 +1,6 @@
+# Shop workbooks contain customer names and phone numbers: never commit them.
+*.xlsx
+*.xls
+*.csv
+*.ods
+node_modules/

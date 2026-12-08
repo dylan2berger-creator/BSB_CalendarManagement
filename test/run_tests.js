@@ -1,0 +1,759 @@
+'use strict';
+// Runs bsb_hail_schedule.gs against mocked Apps Script services and a fake BSB
+// API, using a sample workbook export (.xlsx). The workbook holds customer
+// data, so it is not kept in the repository. Usage:
+//   node test/run_tests.js "/path/to/Yukon Ranchwood - Hi-Tech Hail Schedule.xlsx"
+// or set BSB_SAMPLE_XLSX to that path.
+process.env.TZ = 'America/Chicago'; // the Apps Script project's time zone
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+const { readXlsx } = require('./xlsx');
+const { makeEnv, zoned } = require('./mocks');
+
+const ROOT = path.join(__dirname, '..');
+const SCRIPT = fs.readFileSync(path.join(ROOT, 'bsb_hail_schedule.gs'), 'utf8');
+const XLSX_PATH = process.argv[2] || process.env.BSB_SAMPLE_XLSX ||
+  path.join(ROOT, 'Yukon Ranchwood - Hi-Tech Hail Schedule.xlsx');
+if (!fs.existsSync(XLSX_PATH)) {
+  console.error('Sample workbook not found: ' + XLSX_PATH +
+    '\nPass its path: node test/run_tests.js "/path/to/workbook.xlsx" (or set BSB_SAMPLE_XLSX).');
+  process.exit(2);
+}
+const WORKBOOK = readXlsx(XLSX_PATH);
+const TZ = 'America/Chicago';
+const DOMAIN = 'hail.example-shop.com';
+
+// ---- Loader -------------------------------------------------------------------
+
+function setConst(src, name, value) {
+  const re = new RegExp('const ' + name + ' = [^;]+;');
+  assert(re.test(src), 'config constant ' + name + ' not found');
+  return src.replace(re, 'const ' + name + ' = ' + JSON.stringify(value) + ';');
+}
+
+/** Fresh workbook + mocks + loaded script. */
+function load(opts) {
+  opts = opts || {};
+  const sheets = JSON.parse(JSON.stringify(opts.sheets || WORKBOOK));
+  const env = makeEnv(sheets, { tz: TZ });
+  let src = SCRIPT;
+  if (opts.placeholder) src = setConst(src, 'PLACEHOLDER_EMAIL_DOMAIN', DOMAIN);
+  if (opts.config) Object.keys(opts.config).forEach(function (k) { src = setConst(src, k, opts.config[k]); });
+  const ctx = vm.createContext(Object.assign({}, env.globals));
+  vm.runInContext(src, ctx, { filename: 'bsb_hail_schedule.gs' });
+  const g = {};
+  ['onOpen', 'prepareDayTabs', 'setApiKey', 'setCalendarId', 'listCalendars', 'checkRows', 'postBookings',
+    'markFixedByHand', 'tabDate_', 'parseTime_', 'splitName_', 'extractPhone_', 'nameKey_', 'fingerprint_',
+    'masterPhones_', 'deepFind_'].forEach(function (f) { g[f] = ctx[f]; });
+  env.now = opts.now || zoned(2026, 12, 8, 7, 0, TZ); // Tue Dec 8 2026, 7:00 am, before the first slot
+  ctx.now_ = function () { return new Date(env.now.getTime()); };
+  ctx.clock_ = function () { return env.clockMs; };
+  env.g = g;
+  env.ctx = ctx;
+  if (opts.setup !== false) {
+    env.props.BSB_API_KEY = env.bsb.key;
+    env.props.BSB_CALENDAR_ID = 'cal_hail1';
+  }
+  env.check = function () { env.alerts.length = 0; g.checkRows(); return env.alerts[env.alerts.length - 1]; };
+  env.post = function () { env.alerts.length = 0; env.clockMs = 0; g.postBookings(); return env.alerts.slice(); };
+  env.reqs = function (method, re) {
+    return env.bsb.requests.filter(function (r) { return (!method || r.method === method) && (!re || re.test(r.path)); });
+  };
+  return env;
+}
+
+const ADDED = ['Phone', 'Email', 'BSB Status', 'BSB Repair ID', 'BSB Booking ID', 'BSB Response', 'BSB Posted At', 'BSB Fingerprint'];
+
+// Sample-workbook rows the tests use, by position. Names, phones and claim
+// numbers are read from the workbook at run time, so no customer data is kept
+// in this file. The 'sample workbook shape' test checks these assumptions.
+const T8 = 'Tues 12-8', W9 = 'Wed 12-9', F18 = 'Fri 12-18';
+const ROW = { t8_0800: 2, t8_0830: 3, t8_0930: 5, t8_1300: 10, t8_comma: 11, w9_0800: 2, f18_notesPhone: 5 };
+function wb(tab, r, c) {
+  const sh = WORKBOOK.find(function (s) { return s.name === tab; });
+  const x = sh && (sh.cells[r - 1] || [])[c - 1];
+  return x ? String(x.d) : '';
+}
+const NOTES_PHONE = '+1' + wb(F18, ROW.f18_notesPhone, 5).replace(/\D/g, '').slice(-10);
+/** Move a row's cells B.. to another row (what cut + paste of B:end does). */
+function moveRow(env, fromTab, fromRow, toTab, toRow) {
+  const a = env.ss.sheet(fromTab), b = env.ss.sheet(toTab);
+  const width = Math.max(a.getLastColumn(), b.getLastColumn());
+  const vals = [];
+  for (let c = 2; c <= width; c++) vals.push(a.val(fromRow, c));
+  for (let c = 2; c <= width; c++) a.set(fromRow, c, '');
+  // destination columns are matched by header, as a scheduler would paste whole rows between identical tabs
+  const ha = a.header(), hb = b.header();
+  for (let c = 2; c <= width; c++) {
+    const name = ha[c - 1];
+    const dest = name ? hb.findIndex(function (h) { return h.trim() === name.trim(); }) + 1 : c;
+    if (dest > 0) b.set(toRow, dest, vals[c - 2]);
+  }
+}
+function lastAlert(env) { return env.alerts[env.alerts.length - 1] || ''; }
+function sentCount(alerts) {
+  const a = alerts.find(function (x) { return /^Send \d+ change/.test(x); });
+  return a ? Number(a.match(/^Send (\d+)/)[1]) : 0;
+}
+
+// ---- Tests --------------------------------------------------------------------
+
+const tests = [];
+function test(name, fn) { tests.push({ name: name, fn: fn }); }
+
+test('sample workbook shape the other tests rely on', function () {
+  [[T8, ROW.t8_0800, '8:00 AM'], [T8, ROW.t8_0830, '8:30 AM'], [T8, ROW.t8_0930, '9:30 AM'], [T8, ROW.t8_1300, '1:00 PM'],
+    [T8, ROW.t8_comma, '1:30 PM'], [W9, ROW.w9_0800, '8:00 AM'], [F18, ROW.f18_notesPhone, '9:30 AM']].forEach(function (x) {
+    assert.strictEqual(wb(x[0], x[1], 1), x[2], x[0] + ' row ' + x[1] + ' time');
+    assert(wb(x[0], x[1], 2).trim(), x[0] + ' row ' + x[1] + ' has a name');
+  });
+  assert(/^[^,]+,[^,]+$/.test(wb(T8, ROW.t8_comma, 2)), 'a "LAST, FIRST" name');
+  assert(/^\+1\d{10}$/.test(NOTES_PHONE), 'a phone in the NOTES cell');
+  assert.strictEqual(wb(F18, ROW.f18_notesPhone, 2).trim().split(/\s+/).length, 2, 'a two-word name');
+  assert.strictEqual(wb(T8, 18, 2), ' ', 'a name cell holding only a space');
+});
+
+test('tab names parse to dates, year closest to today', function () {
+  const env = load();
+  const td = env.g.tabDate_;
+  const dec8 = zoned(2026, 12, 8, 7, 0, TZ);
+  assert.strictEqual(td('Tues 12-8', dec8), '2026-12-08');
+  assert.strictEqual(td('Thurs  12-10 ', dec8), '2026-12-10');
+  assert.strictEqual(td('Fri  12-11 ', dec8), '2026-12-11');
+  assert.strictEqual(td('Sun 12-20', dec8), '2026-12-20');
+  assert.strictEqual(td('Mon 12/14', dec8), '2026-12-14');
+  assert.strictEqual(td('Mon 1-4', zoned(2026, 12, 30, 9, 0, TZ)), '2027-01-04');
+  assert.strictEqual(td('Tues 12-29', zoned(2027, 1, 2, 9, 0, TZ)), '2026-12-29');
+  assert.strictEqual(td('Yukon Ranchwood', dec8), null);
+  assert.strictEqual(td('BSB Calendars', dec8), null);
+  assert.strictEqual(td('Mon 2-30', dec8), null, 'impossible date');
+  assert.strictEqual(td('Mon 13-1', dec8), null);
+  assert.strictEqual(td('Tues 123-8', dec8), null);
+  // every day tab in the sample workbook is found, master tab is not
+  const names = WORKBOOK.map(function (s) { return s.name; });
+  const found = names.filter(function (n) { return td(n, dec8); });
+  assert.strictEqual(found.length, 13);
+  assert(found.indexOf('Yukon Ranchwood') === -1);
+});
+
+test('time parsing', function () {
+  const pt = load().g.parseTime_;
+  const t = function (s) { const r = pt(s); return r ? r.h + ':' + r.m : null; };
+  assert.strictEqual(t('8:00 AM'), '8:0');
+  assert.strictEqual(t('8:00:00 AM'), '8:0');
+  assert.strictEqual(t('1:30 PM'), '13:30');
+  assert.strictEqual(t('12:00 PM'), '12:0');
+  assert.strictEqual(t('12:30 am'), '0:30');
+  assert.strictEqual(t('5:00 p.m.'), '17:0');
+  assert.strictEqual(t('13:30'), '13:30');
+  assert.strictEqual(t('8am'), '8:0');
+  assert.strictEqual(t('4 PM'), '16:0');
+  assert.strictEqual(t(''), null);
+  assert.strictEqual(t('Time'), null);
+  assert.strictEqual(t('Estimator # 1'), null);
+  assert.strictEqual(t('25:00'), null);
+  assert.strictEqual(t('13:00 PM'), null);
+  assert.strictEqual(t('8:75 AM'), null);
+});
+
+test('name splitting', function () {
+  const sn = load().g.splitName_;
+  const s = function (x) { const r = sn(x); return r.first + ' / ' + r.last; };
+  assert.strictEqual(s('Sam Carter'), 'Sam / Carter');
+  assert.strictEqual(s('CARTER, SAM'), 'SAM / CARTER');
+  assert.strictEqual(s('RIVERA, ANA LUISA'), 'ANA LUISA / RIVERA');
+  assert.strictEqual(s('NGUYEN, TOM  '), 'TOM / NGUYEN');
+  assert.strictEqual(s('Lee Ortiz #405-555-0142'), 'Lee / Ortiz');
+  assert.strictEqual(s("Acme's"), "Acme's / ");
+  assert.strictEqual(s('Okafor #405-555-0177'), 'Okafor / ');
+  assert.strictEqual(s(' Jo Baker'), 'Jo / Baker');
+  const nk = load().g.nameKey_;
+  assert.strictEqual(nk('CARTER, SAM'), nk('Sam Carter'));
+  assert.strictEqual(nk('Lee Ortiz #405-555-0142'), nk('LEE ORTIZ'));
+  assert.notStrictEqual(nk('CARTER, SAL'), nk('SAM CARTER'));
+});
+
+test('phone extraction: real phones match, claim numbers do not', function () {
+  const ep = load().g.extractPhone_;
+  assert.strictEqual(ep('Lee Ortiz #405-555-0142'), '+14055550142');
+  assert.strictEqual(ep('405-555-0187'), '+14055550187');
+  assert.strictEqual(ep('call (405) 555-0110 after 3'), '+14055550110');
+  assert.strictEqual(ep('405.555.0123'), '+14055550123');
+  assert.strictEqual(ep('+1 405 555 0156'), '+14055550156');
+  assert.strictEqual(ep('4055550199'), '+14055550199');
+  assert.strictEqual(ep(4055550168), '+14055550168', 'number typed into a General cell');
+  // claim numbers and other look-alikes, in the shapes found in shop workbooks
+  // (the first two are the examples from the spec)
+  ['36-0Z6N-46601', '1006-98-2692.1', 'State Farm 36-0Z9P-12301', 'Hartford PA0012345678-01',
+    '71-00012345-SR-1234567', '#2812345', 'CEI / 2812346', 'AT4212345', '36-V912-3Q0', 'H1234Ab',
+    '36-99X1-23X01', '1006-98-5678.1', '53-0Z9P-12301', '', 'Spanish Speaker',
+    '1ST ATTEMPT: LEFT A VOICEMAIL TO SCHEDULE HAIL ESTIMATE-12/7', '123-456-7890', '12345678901234',
+  ].forEach(function (s) { assert.strictEqual(ep(s), '', 'should not match: ' + s); });
+});
+
+test('prepare day tabs: adds columns once, to the right, hides fingerprint', function () {
+  const env = load();
+  // existing non-empty headers (Fri 12-11 has a whitespace-only cell in F25, so its F1 is an empty header)
+  const before = env.ss.sheets.map(function (s) {
+    const h = s.header();
+    while (h.length && !h[h.length - 1].trim()) h.pop();
+    return h;
+  });
+  env.g.prepareDayTabs();
+  env.g.prepareDayTabs();
+  env.ss.sheets.forEach(function (sh, k) {
+    const h = sh.header();
+    // existing headers untouched
+    before[k].forEach(function (x, i) { assert.strictEqual(h[i], x, sh.name + ' col ' + (i + 1) + ' changed'); });
+    if (k === 0) { assert.deepStrictEqual(h.slice(0, before[0].length), before[0], 'master tab untouched'); assert.strictEqual(h.indexOf('Phone'), -1); return; }
+    ADDED.forEach(function (name) {
+      assert.strictEqual(h.filter(function (x) { return x === name; }).length, 1, sh.name + ' ' + name);
+      assert(h.indexOf(name) >= before[k].length, name + ' added to the right');
+    });
+    assert(sh.hidden[sh.col('BSB Fingerprint')], 'fingerprint hidden on ' + sh.name);
+    assert.strictEqual(sh.formats[sh.col('Phone') - 1], '@');
+  });
+  assert(/Prepared 13 day tab/.test(lastAlert(env)));
+});
+
+test('prepare: adds grid columns when the sheet is narrow, skips stray data columns', function () {
+  const env = load();
+  const sh = env.ss.sheet('Fri 12-18');
+  sh.maxCols = 6;
+  sh.set(10, 6, 'stray note');
+  env.g.prepareDayTabs();
+  assert.strictEqual(sh.col('Phone'), 7, 'starts after the stray data in F');
+  assert(sh.getMaxColumns() >= 14);
+  assert.strictEqual(sh.val(10, 6), 'stray note');
+});
+
+test('check rows: statuses on the sample workbook, nothing sent', function () {
+  const env = load();
+  const msg = env.check();
+  assert.strictEqual(env.bsb.requests.length, 0);
+  assert(/Check complete/.test(msg));
+  assert(/New bookings ready: 1 \(0 with a placeholder email\)/.test(msg), msg);
+  assert(/Needs phone or email: 19/.test(msg), msg);
+  const fri = env.ss.sheet('Fri 12-18');
+  const r = ROW.f18_notesPhone;
+  assert.strictEqual(fri.get(r, 'BSB Status'), 'READY');
+  assert.strictEqual(fri.get(r, 'Phone'), NOTES_PHONE, 'phone from NOTES copied to Phone');
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(ROW.t8_0800, 'BSB Status'), 'NEEDS PHONE OR EMAIL');
+  assert.strictEqual(tue.get(18, 'BSB Status'), '', 'blank name (single space) skipped');
+  assert.strictEqual(tue.get(2, 'BSB Repair ID'), '', 'check assigns no IDs');
+});
+
+test('master tab phones fill day-tab rows; ambiguous names are not guessed', function () {
+  const env = load();
+  const master = env.ss.sheet('Yukon Ranchwood');
+  master.set(120, 1, 'Lee Ortiz #405-555-0142');    // phone typed after the name
+  master.set(121, 1, "Acme's");                     // business booked several times,
+  master.set(122, 1, "Acme's #405-555-0150");      // phone on only one of its rows
+  master.set(123, 1, 'Kim Park #405-555-0160');     // same name, two different phones
+  master.set(124, 1, 'Kim Park #405-555-0161');
+  const tue15 = env.ss.sheet('Tues 12-15');
+  tue15.set(16, 2, 'ORTIZ, LEE');                   // 4:00 pm, other name order
+  const thu = env.ss.sheet('Thurs 12-17');
+  thu.set(3, 2, "Acme's");
+  thu.set(4, 2, 'Kim Park');
+  env.check();
+  assert.strictEqual(tue15.get(16, 'Phone'), '+14055550142');
+  assert.strictEqual(tue15.get(16, 'BSB Status'), 'READY');
+  assert.strictEqual(thu.get(3, 'Phone'), '+14055550150');
+  assert.strictEqual(thu.get(4, 'Phone'), '', 'two phones for one name: not guessed');
+  assert.strictEqual(thu.get(4, 'BSB Status'), 'NEEDS PHONE OR EMAIL');
+});
+
+test('placeholder emails off: rows without contact are never sent', function () {
+  const env = load();
+  const alerts = env.post();
+  assert.strictEqual(sentCount(alerts), 1);
+  const posts = env.reqs('POST', /^\/bookings$/);
+  assert.strictEqual(posts.length, 1);
+  const p = posts[0].body;
+  assert.deepStrictEqual(p.customerInfo.phoneNums, [{ phoneNum: NOTES_PHONE, phoneNumExtension: '', type: 'CP' }]);
+  assert.deepStrictEqual(p.customerInfo.emails, [], 'emails sent as an empty array');
+  const nm = wb(F18, ROW.f18_notesPhone, 2).trim().split(/\s+/);
+  assert.strictEqual(p.customerInfo.firstName, nm[0]);
+  assert.strictEqual(p.customerInfo.lastName, nm[1]);
+  // 9:30 am Chicago (CST, UTC-6) on Fri Dec 18 2026
+  assert.strictEqual(p.bookingInfo.startTime, '2026-12-18T15:30:00.000Z');
+  assert.strictEqual(p.bookingInfo.endTime, '2026-12-18T16:00:00.000Z');
+  assert.strictEqual(p.bookingInfo.calendarId, 'cal_hail1');
+  // description: prefix | Vehicle | Insurance & claim | NOTES
+  assert.strictEqual(p.bookingInfo.description, ['Hail estimate', wb(F18, ROW.f18_notesPhone, 4).trim(),
+    wb(F18, ROW.f18_notesPhone, 3).trim(), wb(F18, ROW.f18_notesPhone, 5).trim()].join(' | '));
+  assert(!('isOverride' in p.bookingInfo));
+  assert(!('documentId' in p.repairInfo));
+  assert.strictEqual(posts[0].headers['X-Booster-API-Key'], env.bsb.key);
+  // nothing anywhere carries an invented phone
+  env.bsb.requests.forEach(function (r) { (r.body.customerInfo.phoneNums || []).forEach(function (x) { assert.strictEqual(x.phoneNum, NOTES_PHONE); }); });
+});
+
+test('placeholder emails on: unique per booking, stable across reruns', function () {
+  const env = load({ placeholder: true });
+  const msg = env.check();
+  assert(/New bookings ready: 20 \(19 with a placeholder email\)/.test(msg), msg);
+  assert.strictEqual(env.ss.sheet('Tues 12-8').get(2, 'BSB Status'), 'READY (placeholder email)');
+  env.post();
+  const posts = env.reqs('POST', /^\/bookings$/);
+  assert.strictEqual(posts.length, 20);
+  const emails = {};
+  posts.forEach(function (r) {
+    const ci = r.body.customerInfo;
+    if (ci.phoneNums.length) { assert.deepStrictEqual(ci.emails, []); return; }
+    assert.strictEqual(ci.emails.length, 1);
+    const e = ci.emails[0].email;
+    assert.strictEqual(e, 'hail-' + r.body.repairInfo.id + '@' + DOMAIN);
+    assert.strictEqual(ci.emails[0].type, 'EM');
+    assert(!emails[e], 'unique');
+    emails[e] = true;
+  });
+  assert.strictEqual(Object.keys(emails).length, 19);
+  // a failed row retried later keeps its repair ID, so its email does not change
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(2, 'Email'), '', 'placeholder is not written into the Email column');
+});
+
+test('post: booking IDs, fingerprints, statuses stored; second run sends nothing', function () {
+  const env = load({ placeholder: true });
+  const alerts = env.post();
+  assert(/Send 20 change\(s\) to BSB STAGING/.test(alerts.find(function (a) { return /^Send/.test(a); })));
+  assert(/New bookings: 20/.test(lastAlert(env)));
+  const tue = env.ss.sheet('Tues 12-8');
+  const r = ROW.t8_comma;
+  const parts = wb(T8, r, 2).split(',');
+  assert.strictEqual(tue.get(r, 'BSB Status'), 'POSTED');
+  assert(/^bk_\d+$/.test(tue.get(r, 'BSB Booking ID')));
+  assert(/^[0-9a-f-]{36}$/.test(tue.get(r, 'BSB Repair ID')));
+  assert.strictEqual(tue.get(r, 'BSB Fingerprint'), env.g.nameKey_(wb(T8, r, 2)) + '|2026-12-08|13:30');
+  assert(/^[a-z]+ [a-z]+\|/.test(tue.get(r, 'BSB Fingerprint')), 'name key is lower-case words');
+  assert(tue.get(r, 'BSB Posted At') instanceof Date);
+  assert(/Repair record request acknowledged/.test(tue.get(r, 'BSB Response')));
+  const b = env.bsb.bookings[tue.get(r, 'BSB Booking ID')];
+  assert.strictEqual(b.customerInfo.firstName, parts[1].trim());
+  assert.strictEqual(b.customerInfo.lastName, parts[0].trim());
+  assert.strictEqual(b.startTime, '2026-12-08T19:30:00.000Z');
+  // run again: nothing new
+  const n = env.bsb.requests.length;
+  const again = env.post();
+  assert.strictEqual(env.bsb.requests.length, n, 'no requests on rerun');
+  assert(/^Nothing to send/.test(again[again.length - 1]));
+  assert(/Already in BSB, unchanged: 20/.test(again[again.length - 1]));
+  assert.strictEqual(Object.keys(env.bsb.repairs).length, 20);
+});
+
+test('cancel at the confirm dialog sends nothing and assigns no IDs', function () {
+  const env = load({ placeholder: true });
+  env.confirm = false;
+  const alerts = env.post();
+  assert.strictEqual(sentCount(alerts), 20);
+  assert.strictEqual(env.bsb.requests.length, 0);
+  assert.strictEqual(env.ss.sheet('Tues 12-8').get(2, 'BSB Repair ID'), '');
+});
+
+test('past slots are skipped', function () {
+  const env = load({ placeholder: true, now: zoned(2026, 12, 8, 12, 0, TZ) });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'PAST');
+  assert.strictEqual(tue.get(ROW.t8_1300, 'BSB Status'), 'POSTED'); // 1:00 pm
+  assert.strictEqual(env.reqs('POST', /^\/bookings$/).length, 20 - 5);
+});
+
+test('changed time: CHANGED on check, then GET + PUT with updatedAt', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  const from = ROW.t8_0830;
+  const bid = tue.get(from, 'BSB Booking ID');
+  const rid = tue.get(from, 'BSB Repair ID');
+  moveRow(env, 'Tues 12-8', from, 'Tues 12-8', 7);      // to 10:30 am
+  const n = env.bsb.requests.length;
+  const msg = env.check();
+  assert.strictEqual(env.bsb.requests.length, n, 'check sends nothing');
+  assert(/Changed time or date: 1/.test(msg), msg);
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'CHANGED');
+  assert.strictEqual(tue.get(from, 'BSB Status'), '', 'old row moved away entirely');
+  const alerts = env.post();
+  assert(/1 time change/.test(alerts.find(function (a) { return /^Send/.test(a); })));
+  const reqs = env.bsb.requests.slice(n);
+  assert.deepStrictEqual(reqs.map(function (r) { return r.method + ' ' + r.path; }), ['GET /bookings/' + bid, 'PUT /bookings/' + bid]);
+  const put = reqs[1].body;
+  assert.strictEqual(put.startTime, '2026-12-08T16:30:00.000Z');
+  assert.strictEqual(put.endTime, '2026-12-08T17:00:00.000Z');
+  assert(put.updatedAt, 'updatedAt from the GET is sent');
+  assert.deepStrictEqual(Object.keys(put).sort(), ['description', 'endTime', 'startTime', 'updatedAt']);
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'POSTED');
+  assert.strictEqual(tue.get(7, 'BSB Fingerprint'), env.g.nameKey_(wb(T8, ROW.t8_0830, 2)) + '|2026-12-08|10:30');
+  assert.strictEqual(tue.get(7, 'BSB Booking ID'), bid);
+  assert.strictEqual(tue.get(7, 'BSB Repair ID'), rid);
+  assert.strictEqual(env.bsb.bookings[bid].startTime, '2026-12-08T16:30:00.000Z');
+  assert.strictEqual(env.bsb.live().length, 20);
+  const m = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, m, 'nothing on rerun');
+});
+
+test('moved to another day tab: date change goes through PUT', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const from = ROW.t8_0930;
+  const bid = env.ss.sheet('Tues 12-8').get(from, 'BSB Booking ID');
+  moveRow(env, 'Tues 12-8', from, 'Thurs  12-10 ', 4); // 9:00 am Thursday
+  env.post();
+  const put = env.reqs('PUT')[0];
+  assert.strictEqual(put.path, '/bookings/' + bid);
+  assert.strictEqual(put.body.startTime, '2026-12-10T15:00:00.000Z');
+  assert.strictEqual(env.ss.sheet('Thurs  12-10 ').get(4, 'BSB Status'), 'POSTED');
+});
+
+test('undoing a change before sending puts the row back to POSTED', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  moveRow(env, 'Tues 12-8', 3, 'Tues 12-8', 7);
+  env.check();
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'CHANGED');
+  moveRow(env, 'Tues 12-8', 7, 'Tues 12-8', 3);
+  const n = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(tue.get(3, 'BSB Status'), 'POSTED');
+  assert.strictEqual(env.bsb.requests.length, n);
+});
+
+test('name cleared: TO CANCEL on check, cancelled through the API, then the slot is reusable', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  const r = ROW.t8_0800;
+  const bid = tue.get(r, 'BSB Booking ID');
+  const rid = tue.get(r, 'BSB Repair ID');
+  tue.set(r, 2, '');
+  const msg = env.check();
+  assert(/Removed from the sheet \(cancel\): 1/.test(msg), msg);
+  assert.strictEqual(tue.get(r, 'BSB Status'), 'TO CANCEL');
+  const n = env.bsb.requests.length;
+  const alerts = env.post();
+  assert(/1 cancellation/.test(alerts.find(function (a) { return /^Send/.test(a); })));
+  const reqs = env.bsb.requests.slice(n);
+  assert.strictEqual(reqs.length, 1);
+  assert.strictEqual(reqs[0].method + ' ' + reqs[0].path, 'POST /bookings/' + bid);
+  assert.deepStrictEqual(reqs[0].body, { cancelNote: 'Removed from the hail schedule sheet' });
+  assert(env.bsb.bookings[bid].cancelled);
+  assert.strictEqual(tue.get(r, 'BSB Status'), 'CANCELLED');
+  assert.strictEqual(tue.get(r, 'BSB Booking ID'), '');
+  assert.strictEqual(tue.get(r, 'BSB Repair ID'), '');
+  assert.strictEqual(tue.get(r, 'BSB Fingerprint'), '');
+  assert(tue.get(r, 'BSB Response').indexOf(rid) !== -1, 'old repair ID kept in the response for reference');
+  assert(/Cancelled: 1/.test(lastAlert(env)));
+  // rerun: nothing
+  const m = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, m);
+  // new customer typed into the freed slot gets a fresh record
+  tue.set(r, 2, 'Dana Reyes');
+  tue.setBy(r, 'Phone', '405-555-0131');
+  env.post();
+  const p = env.reqs('POST', /^\/bookings$/).pop();
+  assert.notStrictEqual(p.body.repairInfo.id, rid);
+  assert.deepStrictEqual(p.body.customerInfo.phoneNums[0].phoneNum, '+14055550131');
+  assert.strictEqual(tue.get(r, 'BSB Status'), 'POSTED');
+});
+
+test('different name in a booked slot: old booking cancelled, new record posted', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const wed = env.ss.sheet('Wed 12-9');
+  const r = ROW.w9_0800;
+  const oldBid = wed.get(r, 'BSB Booking ID');
+  const oldRid = wed.get(r, 'BSB Repair ID');
+  wed.set(r, 2, 'Maria Lopez');
+  wed.set(r, 5, 'cell 405-555-0122');
+  const msg = env.check();
+  assert(/Different name in a booked slot \(cancel \+ new\): 1/.test(msg), msg);
+  assert.strictEqual(wed.get(r, 'BSB Status'), 'CHANGED');
+  const n = env.bsb.requests.length;
+  env.post();
+  const reqs = env.bsb.requests.slice(n);
+  assert.deepStrictEqual(reqs.map(function (q) { return q.method + ' ' + q.path; }), ['POST /bookings/' + oldBid, 'POST /bookings']);
+  assert(env.bsb.bookings[oldBid].cancelled);
+  const p = reqs[1].body;
+  assert.notStrictEqual(p.repairInfo.id, oldRid, 'new repair record, so the old customer is not renamed');
+  assert.strictEqual(p.customerInfo.firstName, 'Maria');
+  assert.strictEqual(p.customerInfo.phoneNums[0].phoneNum, '+14055550122');
+  assert.strictEqual(p.bookingInfo.startTime, '2026-12-09T14:00:00.000Z');
+  assert.strictEqual(wed.get(r, 'BSB Status'), 'POSTED');
+  assert.notStrictEqual(wed.get(r, 'BSB Booking ID'), oldBid);
+  assert.strictEqual(wed.get(r, 'BSB Fingerprint'), 'lopez maria|2026-12-09|08:00');
+  assert.strictEqual(env.bsb.live().length, 20);
+});
+
+test('different name with no phone or email: booking left alone and flagged', function () {
+  const env = load();
+  env.post();
+  const fri = env.ss.sheet('Fri 12-18');
+  const r = ROW.f18_notesPhone;
+  fri.set(r, 2, 'Someone Else');
+  fri.set(r, 5, '');
+  fri.setBy(r, 'Phone', '');
+  const n = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n);
+  assert.strictEqual(fri.get(r, 'BSB Status'), 'CHANGED');
+  assert(/needs a phone or email/.test(fri.get(r, 'BSB Response')));
+});
+
+test('no booking ID returned: changes and removals are flagged for hand edits', function () {
+  const env = load({ placeholder: true });
+  env.bsb.returnBookingId = false;
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'POSTED');
+  assert.strictEqual(tue.get(2, 'BSB Booking ID'), '');
+  moveRow(env, 'Tues 12-8', 3, 'Tues 12-8', 7);   // 8:30 -> 10:30
+  tue.set(2, 2, '');                               // 8:00 removed
+  const n = env.bsb.requests.length;
+  const msg = env.check();
+  assert(/Fix in BSB by hand: 2/.test(msg), msg);
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n, 'nothing sent without a booking ID');
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'UPDATE IN BSB BY HAND');
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'REMOVE IN BSB BY HAND');
+  // scheduler fixes BSB, selects rows 2-7 and clears the flags
+  env.select('Tues 12-8', 2, 6);
+  env.g.markFixedByHand();
+  assert(/Cleared 2 row/.test(lastAlert(env)));
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'POSTED');
+  assert.strictEqual(tue.get(7, 'BSB Fingerprint'), env.g.nameKey_(wb(T8, ROW.t8_0830, 2)) + '|2026-12-08|10:30');
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'CANCELLED');
+  assert.strictEqual(tue.get(2, 'BSB Repair ID'), '');
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n);
+});
+
+test('rows posted by the earlier version (no fingerprint) are adopted, not re-sent', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  env.ss.sheets.forEach(function (sh) {
+    const c = sh.col('BSB Fingerprint');
+    const b = sh.col('BSB Booking ID');
+    if (c === -1) return;
+    for (let r = 2; r <= sh.getLastRow(); r++) { sh.set(r, c, ''); sh.set(r, b, ''); }
+  });
+  const n = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n);
+  assert.strictEqual(env.ss.sheet('Tues 12-8').get(2, 'BSB Fingerprint'), env.g.nameKey_(wb(T8, 2, 2)) + '|2026-12-08|08:00');
+});
+
+test('a removed booking whose slot has passed is left alone', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  env.now = zoned(2026, 12, 8, 12, 0, TZ);
+  const tue = env.ss.sheet('Tues 12-8');
+  tue.set(2, 2, '');
+  const n = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n);
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'POSTED');
+});
+
+test('errors: status ERROR, key redacted, retry reuses the repair ID', function () {
+  const env = load({ placeholder: true });
+  env.bsb.failNext.push({
+    match: function (q) { return q.method === 'POST' && q.path === '/bookings'; },
+    code: 400,
+    body: JSON.stringify({ message: 'The request could not be processed due to following validation errors',
+      errors: [{ path: 'repairInfo.documentId', message: 'required (key ' + env.bsb.key + ')' }] }),
+  });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'ERROR 400');
+  assert(/documentId/.test(tue.get(2, 'BSB Response')));
+  assert(tue.get(2, 'BSB Response').indexOf(env.bsb.key) === -1);
+  assert(/\[API key removed\]/.test(tue.get(2, 'BSB Response')));
+  assert(/Errors: 1/.test(lastAlert(env)));
+  const rid = tue.get(2, 'BSB Repair ID');
+  env.post();
+  const p = env.reqs('POST', /^\/bookings$/).pop();
+  assert.strictEqual(p.body.repairInfo.id, rid);
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'POSTED');
+  assert.strictEqual(env.bsb.live().length, 20);
+});
+
+test('a network failure inside a batch is pinned to the right row', function () {
+  const env = load({ placeholder: true });
+  let first = true;
+  const orig = env.globals.UrlFetchApp.fetchAll;
+  env.ctx.UrlFetchApp.fetchAll = function (reqs) {
+    if (first) { first = false; throw new Error('Address unavailable'); }
+    return orig(reqs);
+  };
+  env.bsb.failNext.push({ match: function (q) { return q.body && q.body.customerInfo && q.body.customerInfo.lastName === env.g.splitName_(wb(T8, 2, 2)).last; }, throws: 'DNS error' });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'ERROR');
+  assert(/DNS error/.test(tue.get(2, 'BSB Response')));
+  assert.strictEqual(tue.get(3, 'BSB Status'), 'POSTED');
+});
+
+test('updatedAt conflict on PUT is reported and retried next run', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  moveRow(env, 'Tues 12-8', 3, 'Tues 12-8', 7);
+  env.bsb.failNext.push({ match: function (q) { return q.method === 'PUT'; }, code: 400, body: '{"message":"stale","errors":[{"path":"updatedAt","message":"stale"}]}' });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'CHANGED');
+  assert(/ERROR 400/.test(tue.get(7, 'BSB Response')));
+  env.post();
+  assert.strictEqual(tue.get(7, 'BSB Status'), 'POSTED');
+});
+
+test('a copied posted row is not sent, and the copy is named', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const tue = env.ss.sheet('Tues 12-8');
+  const w = tue.getLastColumn();
+  for (let c = 2; c <= w; c++) tue.set(8, c, tue.val(2, c)); // copy the 8:00 row to 11:00
+  const n = env.bsb.requests.length;
+  const msg = env.check();
+  assert(/Repair ID .* is on "Tues 12-8" row 2 and "Tues 12-8" row 8/.test(msg), msg);
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n);
+  assert.strictEqual(tue.get(2, 'BSB Status'), 'POSTED');
+});
+
+test('the API key never reaches a cell, an alert or a log', function () {
+  const env = load({ placeholder: true });
+  env.bsb.failNext.push({ match: function (q) { return q.method === 'POST'; }, code: 500, body: 'echo ' + env.bsb.key });
+  env.post();
+  moveRow(env, 'Tues 12-8', 3, 'Tues 12-8', 7);
+  env.ss.sheet('Tues 12-8').set(4, 2, '');
+  env.post();
+  env.g.listCalendars();
+  const all = [];
+  env.ss.sheets.forEach(function (sh) { sh.rows.forEach(function (r) { (r || []).forEach(function (c) { if (c) all.push(String(c.v), String(c.d)); }); }); });
+  const leaks = all.concat(env.alerts, env.logs).filter(function (s) { return s.indexOf(env.bsb.key) !== -1; });
+  assert.deepStrictEqual(leaks, []);
+});
+
+test('list calendars writes name, ID and description columns', function () {
+  const env = load();
+  env.g.listCalendars();
+  const sh = env.ss.sheet('BSB Calendars');
+  assert.deepStrictEqual(sh.getRange(1, 1, 3, 3).getValues(), [
+    ['Calendar name', 'Calendar ID', 'Description'],
+    ['Hail Estimates', 'cal_hail1', 'Estimator 1'],
+    ['Body Drop-offs', 'cal_body2', ''],
+  ]);
+  assert(/Found 2 calendar/.test(lastAlert(env)));
+  // bad key: shows the HTTP code and body, no key
+  env.props.BSB_API_KEY = 'wrong';
+  env.g.listCalendars();
+  assert.strictEqual(sh.val(2, 1), 401);
+  assert(/Unauthorized/.test(sh.val(2, 2)));
+  assert(/BSB answered 401/.test(lastAlert(env)));
+});
+
+test('set API key and calendar ID go to Script Properties only', function () {
+  const env = load({ setup: false });
+  env.promptAnswers.push('  new-key-123  ', 'cal_hail1');
+  env.g.setApiKey();
+  env.g.setCalendarId();
+  assert.strictEqual(env.props.BSB_API_KEY, 'new-key-123');
+  assert.strictEqual(env.props.BSB_CALENDAR_ID, 'cal_hail1');
+  env.ss.sheets.forEach(function (sh) { sh.rows.forEach(function (r) { (r || []).forEach(function (c) { assert(!c || String(c.v).indexOf('new-key-123') === -1); }); }); });
+  // send refuses without them
+  const env2 = load({ setup: false });
+  env2.post();
+  assert(/Set the API key and calendar ID first/.test(lastAlert(env2)));
+  assert.strictEqual(env2.bsb.requests.length, 0);
+});
+
+test('another run in progress: nothing happens', function () {
+  const env = load({ placeholder: true });
+  env.lockBusy = true;
+  env.post();
+  assert(/Someone else is running/.test(lastAlert(env)));
+  assert.strictEqual(env.bsb.requests.length, 0);
+});
+
+test('optional flags: documentId and isOverride', function () {
+  const env = load({ placeholder: true, config: { SEND_DOCUMENT_ID: true, BOOKING_OVERRIDE: true } });
+  env.post();
+  const p = env.reqs('POST', /^\/bookings$/)[0].body;
+  assert.strictEqual(p.repairInfo.documentId, p.repairInfo.id);
+  assert.strictEqual(p.bookingInfo.isOverride, true);
+});
+
+test('booking ID is found wherever BSB puts it', function () {
+  const df = load().g.deepFind_;
+  assert.strictEqual(df({ data: { message: 'x', bookingId: 'b1' } }, 'bookingId'), 'b1');
+  assert.strictEqual(df({ bookingId: 'b2' }, 'bookingId'), 'b2');
+  assert.strictEqual(df({ data: { booking: { bookingId: 'b3' } } }, 'bookingId'), 'b3');
+  assert.strictEqual(df({ data: { message: 'Repair record request acknowledged' } }, 'bookingId'), null);
+  assert.strictEqual(df(null, 'bookingId'), null);
+});
+
+// ---- Scale: 30 day tabs ---------------------------------------------------------
+
+function bigWorkbook() {
+  const master = JSON.parse(JSON.stringify(WORKBOOK[0]));
+  const tabs = [master];
+  const slots = [];
+  for (let h = 8; h <= 17; h++) [0, 30].forEach(function (m) { if (h === 12 || (h === 17 && m)) return; slots.push([h, m]); });
+  for (let d = 0; d < 30; d++) {
+    const date = new Date(Date.UTC(2026, 11, 9 + d));
+    const name = ['Sun', 'Mon', 'Tues', 'Wed', 'Thurs', 'Fri', 'Sat'][date.getUTCDay()] + ' ' + (date.getUTCMonth() + 1) + '-' + date.getUTCDate();
+    const cells = [[{ v: 'Estimator # 1', d: 'Estimator # 1' }, { v: 'Name', d: 'Name' }, { v: 'Insurance company & Claim # ', d: 'Insurance company & Claim # ' }, { v: 'Vehicle ', d: 'Vehicle ' }, { v: 'NOTES', d: 'NOTES' }]];
+    slots.forEach(function (s, k) {
+      const t = (s[0] % 12 || 12) + ':' + String(s[1]).padStart(2, '0') + ' ' + (s[0] < 12 ? 'AM' : 'PM');
+      const phone = '405-3' + String(d).padStart(2, '0') + '-' + String(1000 + k);
+      cells.push([{ v: (s[0] * 60 + s[1]) / 1440, d: t }, { v: 'Cust' + d + ' Num' + k, d: 'Cust' + d + ' Num' + k },
+        { v: 'State Farm 36-0Z6N-' + d + k, d: 'State Farm 36-0Z6N-' + d + k }, { v: '2020 Ford F150', d: '2020 Ford F150' }, { v: phone, d: phone }]);
+    });
+    tabs.push({ name: name, cells: cells });
+  }
+  return tabs;
+}
+
+test('30 day tabs, 510 rows: batched, few sheet calls, within the time budget', function () {
+  const env = load({ sheets: bigWorkbook() });
+  env.bsb.latencyMs = 2500; // per batch of 20, pessimistic
+  env.post();
+  assert(/New bookings: 510/.test(lastAlert(env)), lastAlert(env));
+  assert.strictEqual(env.fetchCalls, 0, 'no one-by-one fetches');
+  assert.strictEqual(env.fetchAllCalls, Math.ceil(510 / 20));
+  assert(env.clockMs < 4.5 * 60 * 1000);
+  assert(env.ss.stats.writes < 2000, 'sheet writes: ' + env.ss.stats.writes);
+  assert(env.ss.stats.reads < 400, 'sheet reads: ' + env.ss.stats.reads);
+});
+
+test('time budget: stops between batches, the next run finishes, nothing doubles', function () {
+  const env = load({ sheets: bigWorkbook() });
+  env.bsb.latencyMs = 20000; // very slow API: 13-14 batches fit in 4.5 minutes
+  env.post();
+  const done1 = Object.keys(env.bsb.bookings).length;
+  assert(done1 > 0 && done1 < 510);
+  assert(/Not sent \(ran out of time\): \d+\. Run Send to BSB again\./.test(lastAlert(env)), lastAlert(env));
+  env.post();
+  env.post();
+  assert.strictEqual(Object.keys(env.bsb.bookings).length, 510);
+  assert.strictEqual(Object.keys(env.bsb.repairs).length, 510);
+  Object.keys(env.bsb.repairs).forEach(function (k) { assert.strictEqual(env.bsb.repairs[k], 1); });
+});
+
+// ---- Run ------------------------------------------------------------------------
+
+let failed = 0;
+tests.forEach(function (t) {
+  try { t.fn(); console.log('ok   ' + t.name); }
+  catch (e) { failed++; console.log('FAIL ' + t.name + '\n     ' + (e.stack || e).toString().split('\n').slice(0, 4).join('\n     ')); }
+});
+console.log('\n' + (tests.length - failed) + '/' + tests.length + ' passed');
+process.exit(failed ? 1 : 0);
