@@ -127,6 +127,7 @@ function makeUi(env) {
         getResponseText: function () { return text || ''; },
       };
     },
+    showModalDialog: function (html, title) { env.dialogs.push({ title: title, html: html.content }); },
     createMenu: function () {
       const m = { addItem: function () { return m; }, addSeparator: function () { return m; }, addToUi: function () {} };
       return m;
@@ -163,6 +164,10 @@ function makeUtilities() {
       return zoned(+m[1], +m[2], +m[3], +m[4], +m[5], tz);
     },
     getUuid: function () { return crypto.randomUUID(); },
+    formatDate: function (d, tz, fmt) {
+      if (fmt !== 'HH:mm') throw new Error('mock formatDate: unsupported format ' + fmt);
+      return new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+    },
   };
 }
 
@@ -183,7 +188,8 @@ function makeBsb(env) {
     returnBookingId: true,
     failNext: [],       // [{match: fn(req) -> bool, code, body}]
     seq: 0,
-    latencyMs: 300,     // added to the fake clock per batch
+    latencyMs: 300,
+    managed: {},        // calendarId -> [slot IDs]: a calendar with a slot pattern     // added to the fake clock per batch
   };
   function respond(code, obj) {
     const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
@@ -191,6 +197,15 @@ function makeBsb(env) {
   }
   function v400(errors) {
     return respond(400, { message: 'The request could not be processed due to following validation errors', errors: errors });
+  }
+  // Shape of the live API's answer for a managed calendar (seen 2026-12-08).
+  function checkSlot(calId, itemId) {
+    const ids = bsb.managed[calId];
+    if (!ids) return null;
+    const msg = !itemId ? 'calendarPatternItemId is required for a managed calendar.'
+      : ids.indexOf(itemId) === -1 ? 'calendarPatternItemId not found.' : '';
+    return msg ? respond(400, { message: 'The request could not be processed due to following errors',
+      error: [{ code: 'OpenAPIBadRequestError', message: msg }] }) : null;
   }
   bsb.handle = function (url, params) {
     params = params || {};
@@ -243,11 +258,13 @@ function makeBsb(env) {
       if (!bi.calendarId) errs.push({ path: 'bookingInfo.calendarId', message: 'required' });
       if (!ISO_RE.test(bi.startTime || '') || !ISO_RE.test(bi.endTime || '')) errs.push({ path: 'bookingInfo.startTime', message: 'ISO 8601' });
       if (errs.length) return v400(errs);
+      const slotErr = checkSlot(bi.calendarId, bi.calendarPatternItemId);
+      if (slotErr) return slotErr;
       const id = 'bk_' + (++bsb.seq);
       bsb.repairs[ri.id] = (bsb.repairs[ri.id] || 0) + 1;
       bsb.bookings[id] = {
         repairId: ri.id, calendarId: bi.calendarId, startTime: bi.startTime, endTime: bi.endTime,
-        description: bi.description, cancelled: false, updatedAt: '2026-12-08T00:00:0' + (bsb.seq % 10) + '.000Z',
+        description: bi.description, calendarPatternItemId: bi.calendarPatternItemId, cancelled: false, updatedAt: '2026-12-08T00:00:0' + (bsb.seq % 10) + '.000Z',
         customerInfo: ci,
       };
       const data = { message: 'Repair record request acknowledged', docWalletId: 'dw_' + bsb.seq, repairRecordId: 'rr_' + bsb.seq };
@@ -265,6 +282,9 @@ function makeBsb(env) {
         if (extra.length) return v400(extra.map(function (k) { return { path: k, message: 'additional property' }; }));
         if (body.updatedAt !== b.updatedAt) return v400([{ path: 'updatedAt', message: 'stale' }]);
         if (!ISO_RE.test(body.startTime || '') || !ISO_RE.test(body.endTime || '')) return v400([{ path: 'startTime', message: 'ISO 8601' }]);
+        const slotErr = checkSlot(b.calendarId, body.calendarPatternItemId);
+        if (slotErr) return slotErr;
+        if (body.calendarPatternItemId) b.calendarPatternItemId = body.calendarPatternItemId;
         b.startTime = body.startTime; b.endTime = body.endTime; b.description = body.description;
         b.updatedAt = '2026-12-08T01:00:0' + ((++bsb.seq) % 10) + '.000Z';
         return respond(200, { data: { message: 'Repair record request acknowledged' } });
@@ -286,7 +306,7 @@ function makeBsb(env) {
 function makeEnv(sheets, opts) {
   opts = opts || {};
   const env = {
-    alerts: [], promptAnswers: [], confirm: true, logs: [],
+    alerts: [], promptAnswers: [], confirm: true, logs: [], dialogs: [],
     apiRoot: 'https://stg.us-east-1.api.bodyshopbooster.com/open-api',
     noUi: false,         // true inside a time-driven trigger
     triggers: [],
@@ -309,6 +329,12 @@ function makeEnv(sheets, opts) {
         return env.ui;
       },
       flush: function () {},
+    },
+    HtmlService: {
+      createHtmlOutput: function (h) {
+        const o = { content: String(h), setWidth: function () { return o; }, setHeight: function () { return o; } };
+        return o;
+      },
     },
     PropertiesService: {
       getScriptProperties: function () {

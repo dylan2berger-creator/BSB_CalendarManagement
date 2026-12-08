@@ -46,7 +46,7 @@ function load(opts) {
   const g = {};
   ['onOpen', 'prepareDayTabs', 'setApiKey', 'setCalendarId', 'listCalendars', 'checkRows', 'postBookings',
     'markFixedByHand', 'tabDate_', 'parseTime_', 'splitName_', 'extractPhone_', 'nameKey_', 'fingerprint_',
-    'masterPhones_', 'deepFind_'].forEach(function (f) { g[f] = ctx[f]; });
+    'masterPhones_', 'deepFind_', 'loadCalendarSlots', 'saveCalendarSlots'].forEach(function (f) { g[f] = ctx[f]; });
   env.now = opts.now || zoned(2026, 12, 8, 7, 0, TZ); // Tue Dec 8 2026, 7:00 am, before the first slot
   ctx.now_ = function () { return new Date(env.now.getTime()); };
   ctx.clock_ = function () { return env.clockMs; };
@@ -1065,6 +1065,118 @@ test('time budget: stops between batches, the next run finishes, nothing doubles
   assert.strictEqual(Object.keys(env.bsb.bookings).length, 510);
   assert.strictEqual(Object.keys(env.bsb.repairs).length, 510);
   Object.keys(env.bsb.repairs).forEach(function (k) { assert.strictEqual(env.bsb.repairs[k], 1); });
+});
+
+
+// ---- Managed calendars (slot pattern) -------------------------------------------
+
+/** A calendarPatterns response shaped like the live one: every day 8:00-17:00
+ * local in 30-minute slots, times as UTC on the week of Sun Dec 6 2026 (CST). */
+function patternResponse(calId, skip) {
+  const days = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+  return { data: { currentCalendarPattern: {
+    _id: 'pat1', calendarId: calId, bodyShopId: 'shop1', siteTimeZone: TZ, isCurrent: true,
+    bodyShopCalendarPatternDay: days.map(function (day, di) {
+      const items = [];
+      for (let m = 8 * 60; m <= 17 * 60; m += 30) {
+        const hhmm = String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+        if (skip && skip.indexOf(day + '|' + hhmm) !== -1) continue;
+        const st = zoned(2026, 12, 6 + di, Math.floor(m / 60), m % 60, TZ);
+        items.push({ StartTime: st.toISOString(), EndTime: new Date(st.getTime() + 1800000).toISOString(),
+          numberOfBookings: 1, RecurrenceRule: 'FREQ=WEEKLY;', isDST: false, _id: 'slot_' + day + '_' + hhmm.replace(':', '') });
+      }
+      return { dateType: day, patternItems: items, _id: 'day' + di };
+    }),
+  } } };
+}
+function slotIds(resp) {
+  return [].concat.apply([], resp.data.currentCalendarPattern.bodyShopCalendarPatternDay.map(function (d) {
+    return d.patternItems.map(function (i) { return i._id; });
+  }));
+}
+
+test('managed calendar without loaded slots: BSB refuses, rows show the error', function () {
+  const env = load({ placeholder: true });
+  env.bsb.managed.cal_hail1 = slotIds(patternResponse('cal_hail1'));
+  env.post();
+  const tue = env.ss.sheet(T8);
+  assert.strictEqual(tue.get(ROW.t8_0800, 'BSB Status'), 'ERROR 400');
+  assert(/managed calendar/.test(tue.get(ROW.t8_0800, 'BSB Response')));
+  assert.strictEqual(env.bsb.live().length, 0);
+});
+
+test('load calendar slots: dialog opens, pasted pattern saved as weekday + local time', function () {
+  const env = load({ placeholder: true });
+  env.g.loadCalendarSlots();
+  assert.strictEqual(env.dialogs.length, 1);
+  assert(/saveCalendarSlots/.test(env.dialogs[0].html), 'dialog calls the public save function');
+  const msg = env.g.saveCalendarSlots(JSON.stringify(patternResponse('cal_hail1'), null, 2));
+  assert.strictEqual(msg, 'Saved 133 slots.');
+  const sh = env.ss.sheet('BSB Slots');
+  assert.deepStrictEqual(sh.header().slice(0, 5), ['Day', 'Start', 'End', 'Slot ID', 'Calendar ID']);
+  assert.deepStrictEqual([sh.val(2, 1), sh.val(2, 2), sh.val(2, 3), sh.val(2, 4), sh.val(2, 5)],
+    ['SUNDAY', '08:00', '08:30', 'slot_SUNDAY_0800', 'cal_hail1']);
+  // pattern for another calendar: saved, with a note
+  const other = env.g.saveCalendarSlots(JSON.stringify(patternResponse('cal_body2')));
+  assert(/cal_body2/.test(other) && /cal_hail1/.test(other), other);
+  assert.throws(function () { env.g.saveCalendarSlots('{"data":{}}'); }, /not a calendarPatterns response/);
+  assert.throws(function () { env.g.saveCalendarSlots('not json'); }, /not a calendarPatterns response/);
+});
+
+test('managed calendar: each booking names the slot for its weekday and time', function () {
+  const env = load({ placeholder: true });
+  const resp = patternResponse('cal_hail1');
+  env.bsb.managed.cal_hail1 = slotIds(resp);
+  env.g.saveCalendarSlots(JSON.stringify(resp));
+  env.post();
+  assert.strictEqual(env.bsb.live().length, 20);
+  const posts = env.reqs('POST', /^\/bookings$/);
+  const t8 = posts.find(function (q) { return q.body.bookingInfo.startTime === '2026-12-08T14:00:00.000Z'; });
+  assert.strictEqual(t8.body.bookingInfo.calendarPatternItemId, 'slot_TUESDAY_0800');
+  const w9 = posts.find(function (q) { return q.body.bookingInfo.startTime === '2026-12-09T14:00:00.000Z'; });
+  assert.strictEqual(w9.body.bookingInfo.calendarPatternItemId, 'slot_WEDNESDAY_0800');
+  const f18 = posts.find(function (q) { return q.body.bookingInfo.startTime === '2026-12-18T15:30:00.000Z'; });
+  assert.strictEqual(f18.body.bookingInfo.calendarPatternItemId, 'slot_FRIDAY_0930');
+  assert.strictEqual(f18.body.bookingInfo.endTime, '2026-12-18T16:00:00.000Z');
+  // moving a row sends the new slot
+  moveRow(env, W9, ROW.w9_0800, 'Thurs  12-10 ', 3);
+  env.post();
+  const put = env.reqs('PUT').pop();
+  assert.strictEqual(put.body.calendarPatternItemId, 'slot_THURSDAY_0830');
+  assert.strictEqual(put.body.startTime, '2026-12-10T14:30:00.000Z');
+  assert.strictEqual(env.ss.sheet('Thurs  12-10 ').get(3, 'BSB Status'), 'POSTED');
+});
+
+test('managed calendar: a time with no slot is held back with a clear status', function () {
+  const env = load({ placeholder: true });
+  const resp = patternResponse('cal_hail1', ['TUESDAY|13:00']);
+  env.bsb.managed.cal_hail1 = slotIds(resp);
+  env.g.saveCalendarSlots(JSON.stringify(resp));
+  const msg = env.check();
+  assert(/No BSB calendar slot at that time: 1/.test(msg), msg);
+  const tue = env.ss.sheet(T8);
+  assert.strictEqual(tue.get(ROW.t8_1300, 'BSB Status'), 'NO BSB SLOT AT THIS TIME');
+  assert(/tuesdays at 13:00/.test(tue.get(ROW.t8_1300, 'BSB Response')));
+  env.post();
+  assert.strictEqual(env.bsb.live().length, 19);
+  assert.strictEqual(env.reqs('POST', /^\/bookings$/).filter(function (q) {
+    return q.body.bookingInfo.startTime === '2026-12-08T19:00:00.000Z'; }).length, 0);
+  // slot added in BSB and reloaded: the row goes out
+  const full = patternResponse('cal_hail1');
+  env.bsb.managed.cal_hail1 = slotIds(full);
+  env.g.saveCalendarSlots(JSON.stringify(full));
+  env.post();
+  assert.strictEqual(tue.get(ROW.t8_1300, 'BSB Status'), 'POSTED');
+  assert.strictEqual(env.bsb.live().length, 20);
+});
+
+test('slots loaded for a different calendar are not used', function () {
+  const env = load({ placeholder: true });
+  env.g.saveCalendarSlots(JSON.stringify(patternResponse('cal_body2')));
+  env.post();
+  const p = env.reqs('POST', /^\/bookings$/)[0];
+  assert.strictEqual(p.body.bookingInfo.calendarPatternItemId, undefined);
+  assert.strictEqual(env.bsb.live().length, 20);
 });
 
 // ---- Run ------------------------------------------------------------------------

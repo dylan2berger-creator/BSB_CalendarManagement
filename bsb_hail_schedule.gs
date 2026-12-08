@@ -55,6 +55,7 @@ const BASE_URLS = {
 const SLOT_MINUTES = 30;                  // length of each booking
 const DESCRIPTION_PREFIX = 'Hail estimate';
 const CALENDARS_SHEET = 'BSB Calendars';
+const SLOTS_SHEET = 'BSB Slots'; // slot pattern of a managed calendar (BSB > Load calendar slots)
 const CANCEL_NOTE = 'Removed from the hail schedule sheet';
 const LOG_SHEET = 'BSB Sync Log';          // what each run did (visible)
 const LOG_KEEP = 1000;                     // log rows kept
@@ -114,6 +115,7 @@ const ST = {
   MISSING: 'NEEDS PHONE OR EMAIL',
   PAST: 'PAST',
   BAD_TIME: 'BAD TIME',
+  NO_SLOT: 'NO BSB SLOT AT THIS TIME',
   UPDATE_BY_HAND: 'UPDATE IN BSB BY HAND',
   REMOVE_BY_HAND: 'REMOVE IN BSB BY HAND',
   SKIPPED: 'NOT SENT (cancel/reschedule note)',
@@ -130,6 +132,7 @@ function onOpen() {
     .addItem('Set API key', 'setApiKey')
     .addItem('List calendars', 'listCalendars')
     .addItem('Set calendar ID', 'setCalendarId')
+    .addItem('Load calendar slots', 'loadCalendarSlots')
     .addSeparator()
     .addItem('Check rows (sends nothing)', 'checkRows')
     .addItem('Send to BSB', 'postBookings')
@@ -139,6 +142,85 @@ function onOpen() {
     .addSeparator()
     .addItem('Mark selected rows fixed by hand', 'markFixedByHand')
     .addToUi();
+}
+
+// ---- Calendar slots (managed calendars) -----------------------------------
+// A BSB calendar with a slot pattern ("managed") only takes bookings that name
+// one of its slots (calendarPatternItemId). The Open API has no documented way
+// to read the pattern, so a person pastes the pattern the BSB web app loads
+// (GET .../v1/calendars/{id}/calendarPatterns, browser Network tab) and the
+// script keeps weekday + local start time -> slot ID in the "BSB Slots" tab.
+
+const DAY_NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+
+function loadCalendarSlots() {
+  const html = HtmlService.createHtmlOutput(
+    '<div style="font:13px Arial,sans-serif">' +
+    '<p>In BSB, open the calendar with the browser\'s Network tab showing (F12), find the ' +
+    '<b>calendarPatterns</b> request, and paste its <b>Response</b> here. Not the Headers.</p>' +
+    '<textarea id="t" style="width:100%;height:300px;font:11px monospace"></textarea>' +
+    '<p><button id="b" onclick="go()">Save slots</button> <span id="m"></span></p></div>' +
+    '<script>function go(){var b=document.getElementById("b"),m=document.getElementById("m");' +
+    'b.disabled=true;m.textContent="Saving...";google.script.run' +
+    '.withSuccessHandler(function(r){m.textContent=r;b.disabled=false;})' +
+    '.withFailureHandler(function(e){m.textContent=e.message;b.disabled=false;})' +
+    '.saveCalendarSlots(document.getElementById("t").value);}</script>')
+    .setWidth(620).setHeight(440);
+  SpreadsheetApp.getUi().showModalDialog(html, 'Load calendar slots');
+}
+
+/** Called from the dialog. Returns a message for the person. */
+function saveCalendarSlots(text) {
+  const parsed = parseJson_(String(text || '').trim());
+  const days = parsed && deepFind_(parsed, 'bodyShopCalendarPatternDay');
+  if (!Array.isArray(days)) throw new Error('That is not a calendarPatterns response (no bodyShopCalendarPatternDay found).');
+  const pattern = deepFind_(parsed, 'currentCalendarPattern') || parsed;
+  const ss = SpreadsheetApp.getActive();
+  const tz = String(pattern.siteTimeZone || ss.getSpreadsheetTimeZone());
+  const calId = String(pattern.calendarId || deepFind_(parsed, 'calendarId') || '');
+  const rows = [['Day', 'Start', 'End', 'Slot ID', 'Calendar ID', 'Loaded']];
+  const loaded = new Date();
+  days.forEach(function (d) {
+    (d.patternItems || []).forEach(function (it) {
+      if (!it || !it._id || !it.StartTime) return;
+      const st = new Date(it.StartTime), en = new Date(it.EndTime || it.StartTime);
+      rows.push([String(d.dateType || '').toUpperCase(), Utilities.formatDate(st, tz, 'HH:mm'),
+        Utilities.formatDate(en, tz, 'HH:mm'), String(it._id), calId, loaded]);
+    });
+  });
+  if (rows.length === 1) throw new Error('The pattern has no slots.');
+  const sh = ss.getSheetByName(SLOTS_SHEET) || ss.insertSheet(SLOTS_SHEET);
+  sh.clearContents();
+  sh.getRange(1, 1, rows.length, 5).setNumberFormat('@');
+  sh.getRange(1, 1, rows.length, 6).setValues(rows);
+  const cur = PropertiesService.getScriptProperties().getProperty(PROP_CAL);
+  return 'Saved ' + (rows.length - 1) + ' slots.' + (cur && calId && cur !== calId
+    ? ' Note: these are for calendar ' + calId + ', but the calendar ID set is ' + cur + '. Slots are only used for their own calendar.'
+    : '');
+}
+
+/** weekday|HH:mm -> { id, end } for this calendar, or null if it has no loaded slots. */
+function slotMap_(ss, calendarId) {
+  const sh = ss.getSheetByName(SLOTS_SHEET);
+  if (!sh || sh.getLastRow() < 2) return null;
+  const v = sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues();
+  const map = {};
+  let any = false;
+  v.forEach(function (r) {
+    if (String(r[4]).trim() && String(r[4]).trim() !== calendarId) return;
+    const t = parseTime_(r[1]);
+    if (!t || !String(r[3]).trim()) return;
+    const e = parseTime_(r[2]);
+    map[String(r[0]).trim().toUpperCase() + '|' + pad_(t.h) + ':' + pad_(t.m)] =
+      { id: String(r[3]).trim(), end: e ? pad_(e.h) + ':' + pad_(e.m) : '' };
+    any = true;
+  });
+  return any ? map : null;
+}
+
+function weekday_(ymd) {
+  const p = ymd.split('-');
+  return DAY_NAMES[new Date(Date.UTC(+p[0], +p[1] - 1, +p[2])).getUTCDay()];
 }
 
 // ---- Setup ----------------------------------------------------------------
@@ -315,8 +397,9 @@ function run_(mode) {
   }
 
   const phoneBook = masterPhones_(ss);
+  const slots = calendarId ? slotMap_(ss, calendarId) : null;
   const counts = {
-    ready: 0, placeholder: 0, missing: 0, past: 0, bad: 0, already: 0, byHand: 0, skippedNote: 0,
+    noSlot: 0, ready: 0, placeholder: 0, missing: 0, past: 0, bad: 0, already: 0, byHand: 0, skippedNote: 0,
     update: 0, contact: 0, replace: 0, cancel: 0, orphan: 0,
     posted: 0, updated: 0, contactUpdated: 0, cancelled: 0, failed: 0, notSent: 0, held: 0,
   };
@@ -402,7 +485,13 @@ function run_(mode) {
       }
       const hhmm = pad_(time.h) + ':' + pad_(time.m);
       const start = Utilities.parseDate(t.ymd + ' ' + hhmm, tz, 'yyyy-MM-dd HH:mm');
-      const end = new Date(start.getTime() + SLOT_MINUTES * 60000);
+      // Managed calendar: the booking must name the slot at this weekday and time.
+      const slot = slots ? slots[weekday_(t.ymd) + '|' + hhmm] || null : null;
+      const end = slot && slot.end && slot.end > hhmm
+        ? Utilities.parseDate(t.ymd + ' ' + slot.end, tz, 'yyyy-MM-dd HH:mm')
+        : new Date(start.getTime() + SLOT_MINUTES * 60000);
+      const noSlotMsg = 'No slot in the BSB calendar on ' + weekday_(t.ymd).toLowerCase() + 's at ' + hhmm +
+        '. Add it to the calendar pattern in BSB, then BSB > Load calendar slots again.';
       const desc = [
         DESCRIPTION_PREFIX,
         c.veh === -1 ? '' : String(row[c.veh] || '').trim(),
@@ -446,10 +535,13 @@ function run_(mode) {
         } else {
           buf.set('BSB Status', i, ST.CHANGED);
           const base = { buf: buf, i: i, bookingId: bookingId, repairId: repairId, nw: nw, tab: tabName, row: rowNum, name: rawName, start: start };
-          if (needBooking) {
+          if (needBooking && slots && !slot) {
+            buf.set('BSB Response', i, noSlotMsg); counts.noSlot++;
+          } else if (needBooking) {
             counts.update++;
-            jobs.update.push(Object.assign({ kind: 'update', what: coreSame ? 'details' : 'time',
-              body: { startTime: start.toISOString(), endTime: end.toISOString(), description: desc } }, base));
+            const body = { startTime: start.toISOString(), endTime: end.toISOString(), description: desc };
+            if (slot) body.calendarPatternItemId = slot.id;
+            jobs.update.push(Object.assign({ kind: 'update', what: coreSame ? 'details' : 'time', body: body }, base));
           }
           if (!contactSame && repairId) {
             counts.contact++;
@@ -462,6 +554,12 @@ function run_(mode) {
       }
 
       // ---- New bookings and replacements ----
+      if (slots && !slot) {
+        if (kind === 'replace') buf.set('BSB Response', i, noSlotMsg);
+        else { buf.set('BSB Status', i, ST.NO_SLOT); buf.set('BSB Response', i, noSlotMsg); }
+        counts.noSlot++;
+        continue;
+      }
       const placeholder = !phone && !email && !!PLACEHOLDER_EMAIL_DOMAIN;
       if (!phone && !email && !placeholder) {
         if (kind === 'replace') buf.set('BSB Response', i, 'New name needs a phone or email before the booking can be replaced.');
@@ -476,6 +574,7 @@ function run_(mode) {
         phone: phone, email: email, placeholder: placeholder, name: rawName, tab: tabName, row: rowNum, start: start,
         bookingInfo: { calendarId: calendarId, startTime: start.toISOString(), endTime: end.toISOString(), description: desc },
       };
+      if (slot) job.bookingInfo.calendarPatternItemId = slot.id;
       if (kind === 'replace') { counts.replace++; jobs.replace.push(job); continue; }
       counts.ready++;
       if (placeholder) counts.placeholder++;
@@ -528,6 +627,7 @@ function run_(mode) {
       'In the past: ' + counts.past,
       'Bad time: ' + counts.bad,
     ];
+    if (slots || counts.noSlot) lines.push('No BSB calendar slot at that time: ' + counts.noSlot);
     return lines.join('\n') + (warnings.length ? '\n\nWARNINGS\n' + warnings.join('\n') : '');
   };
 
@@ -711,6 +811,7 @@ function run_(mode) {
 
 function oneLine_(counts, warnings) {
   return 'needs phone/email ' + counts.missing + ', fix by hand ' + counts.byHand + ', bad time ' + counts.bad +
+    (counts.noSlot ? ', no BSB slot ' + counts.noSlot : '') +
     (warnings.length ? ', warnings ' + warnings.length : '') + '.';
 }
 

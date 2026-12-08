@@ -11,7 +11,8 @@ This sheet can send its hail-estimate appointments to your shop's BodyShop Boost
    The script talks to BSB's test system until whoever maintains it sets `ENV` at the top of the script: `PROD` for a US BSB account, `PROD_CA` for a Canadian one. The key only works with the matching setting; a mismatch shows up as 401 in the next step.
 5. **BSB → List calendars**. A "BSB Calendars" tab appears with each calendar's name and ID. Copy the ID of the calendar for hail estimates.
 6. **BSB → Set calendar ID**. Paste that ID.
-7. Optional, recommended when several people edit the sheet: **BSB → Turn on automatic sync**. See below.
+7. **Only if the BSB calendar has time slots set up** (Configure Pattern Template in BSB; bookings fail with "calendarPatternItemId is required for a managed calendar" otherwise): in BSB, open the calendar with the browser's developer tools on the **Network** tab (F12), click the request named **calendarPatterns**, and copy its **Response** (not the Headers). Then **BSB → Load calendar slots**, paste it, and click **Save slots**. A "BSB Slots" tab lists each weekday and time. Do this again whenever the calendar's slots are changed in BSB.
+8. Optional, recommended when several people edit the sheet: **BSB → Turn on automatic sync**. See below.
 
 ## Daily use
 
@@ -63,6 +64,7 @@ Every run, automatic or by hand, is written to the **BSB Sync Log** tab: the top
 | UPDATE IN BSB BY HAND | Changed, but BSB didn't give an ID the script can use to move it. | Move it in BSB yourself, select the row, then **BSB → Mark selected rows fixed by hand**. |
 | REMOVE IN BSB BY HAND | Deleted, but the script can't cancel it (same reason). | Cancel it in BSB yourself, then use **Mark selected rows fixed by hand**. |
 | PAST | The time slot has passed. Not sent. | Nothing. |
+| NO BSB SLOT AT THIS TIME | The BSB calendar has no slot at that weekday and time. Not sent. | Add the slot to the calendar in BSB and load the slots again, or move the appointment. |
 | BAD TIME | The time in column A can't be read. | Fix it (e.g. "9:30 AM"). |
 | ERROR 400 / 401 / 500 | BSB refused it. The reason is in BSB Response. | 401: the API key is wrong. Otherwise send the BSB Response text to whoever supports this sheet. The row is retried next time you send. |
 
