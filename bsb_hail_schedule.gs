@@ -6,12 +6,24 @@
  * Reads every day tab (tab name contains a date like "Tues 12-8"). Each row
  * with a Name becomes one booking at that row's time slot.
  *
+ * What counts as a change (anyone may edit the sheet):
+ *   new name in a slot            -> new booking
+ *   row moved / time or tab edited -> booking moved
+ *   vehicle, insurance, notes      -> booking description updated
+ *   phone or email                 -> customer's contact updated
+ *   different name in a slot       -> old booking cancelled, new one made
+ *   name cleared, or NOTES/Name says cancel(led), resched(uled) or no show
+ *                                  -> booking cancelled
+ *   row or whole tab deleted       -> booking cancelled (found via the hidden
+ *                                     "BSB Registry" tab)
+ *
  * BSB Open API (Swagger: /open-api/swagger.json, read 2026-12-08):
  *   GET  /v1/calendars               list the site's booking calendars
  *   POST /v1/bookings                create/update a repair record plus a booking
  *   GET  /v1/bookings/{bookingId}    read a booking (gives updatedAt)
  *   PUT  /v1/bookings/{bookingId}    change start/end/description (needs updatedAt)
  *   POST /v1/bookings/{bookingId}    cancel a booking (body: cancelNote)
+ *   POST /v0.1/repair                update the repair record's customer contact
  * Auth: header X-Booster-API-Key (BSB Admin > Integrations > Open API).
  *
  * SETUP (once per workbook; one workbook = one shop = one BSB site)
@@ -22,6 +34,8 @@
  * 5. BSB > Check rows            marks each row and says what is missing.
  * 6. BSB > Send to BSB           posts new rows, moves changed ones, cancels
  *                                removed ones, after you confirm the counts.
+ * 7. Optional: BSB > Turn on automatic sync   does step 6 every 10 minutes
+ *                                without a dialog (large cancellations wait).
  */
 
 // ---- Config ---------------------------------------------------------------
@@ -37,6 +51,20 @@ const SLOT_MINUTES = 30;                  // length of each booking
 const DESCRIPTION_PREFIX = 'Hail estimate';
 const CALENDARS_SHEET = 'BSB Calendars';
 const CANCEL_NOTE = 'Removed from the hail schedule sheet';
+const LOG_SHEET = 'BSB Sync Log';          // what each run did (visible)
+const LOG_KEEP = 1000;                     // log rows kept
+const REGISTRY_SHEET = 'BSB Registry';     // every booking sent (hidden)
+
+// A row whose NOTES or Name contains one of these words is treated as
+// cancelled: its booking is cancelled, or it is never sent.
+const CANCEL_WORDS = /\b(cancel(?:l?ed|s|ling)?|resched(?:uled?)?|no[ -]?show)\b/i;
+
+// Automatic sync (BSB > Turn on automatic sync). AUTO_SYNC_MINUTES must be 1,
+// 5, 10, 15 or 30. An automatic run never cancels more than AUTO_MAX_CANCELS
+// bookings: above that (e.g. a tab was deleted) all its cancellations wait for
+// someone to confirm them with BSB > Send to BSB.
+const AUTO_SYNC_MINUTES = 10;
+const AUTO_MAX_CANCELS = 5;
 
 // BSB requires a phone or email on every booking. When a row has neither and
 // this is set, the script sends a unique made-up address per booking, e.g.
@@ -83,6 +111,7 @@ const ST = {
   BAD_TIME: 'BAD TIME',
   UPDATE_BY_HAND: 'UPDATE IN BSB BY HAND',
   REMOVE_BY_HAND: 'REMOVE IN BSB BY HAND',
+  SKIPPED: 'NOT SENT (cancel/reschedule note)',
 };
 // Statuses meaning "this row has a live booking in BSB".
 const LIVE = [ST.POSTED, ST.CHANGED, ST.CANCEL, ST.UPDATE_BY_HAND, ST.REMOVE_BY_HAND];
@@ -99,6 +128,9 @@ function onOpen() {
     .addSeparator()
     .addItem('Check rows (sends nothing)', 'checkRows')
     .addItem('Send to BSB', 'postBookings')
+    .addSeparator()
+    .addItem('Turn on automatic sync', 'turnOnAutoSync')
+    .addItem('Turn off automatic sync', 'turnOffAutoSync')
     .addSeparator()
     .addItem('Mark selected rows fixed by hand', 'markFixedByHand')
     .addToUi();
@@ -188,38 +220,107 @@ function listCalendars() {
 
 // ---- Check / send ---------------------------------------------------------
 
-function checkRows() { withLock_(function () { run_(false); }); }
-function postBookings() { withLock_(function () { run_(true); }); }
+function checkRows() { withLock_(function () { run_('check'); }); }
+function postBookings() { withLock_(function () { run_('send'); }); }
 
 function withLock_(fn) {
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(5000)) {
-    SpreadsheetApp.getUi().alert('Someone else is running a BSB check or send on this workbook. Try again in a minute.');
+    SpreadsheetApp.getUi().alert('Someone else is running a BSB check or send on this workbook (or the automatic sync is running). Try again in a minute.');
     return;
   }
   try { fn(); } finally { lock.releaseLock(); }
 }
 
-function run_(doPost) {
-  const t0 = clock_();
+// ---- Automatic sync ---------------------------------------------------------
+
+/**
+ * Time-driven trigger target. Sends new bookings, changes and cancellations
+ * without a dialog. More than AUTO_MAX_CANCELS cancellations in one run are
+ * held for a person to confirm with "Send to BSB". Results go to the log tab.
+ */
+function autoSync() {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(1000)) return; // someone is sending by hand; try next time
+  try {
+    run_('auto');
+  } catch (e) {
+    const key = PropertiesService.getScriptProperties().getProperty(PROP_KEY);
+    writeLog_([], 'Automatic sync FAILED at ' + now_().toISOString() + ': ' + redact_(e.message, key), '');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function turnOnAutoSync() {
   const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty(PROP_KEY) || !props.getProperty(PROP_CAL)) { ui.alert('Set the API key and calendar ID first.'); return; }
+  const ok = ui.alert('Turn on automatic sync?',
+    'Every ' + AUTO_SYNC_MINUTES + ' minutes the script will send new appointments, changes and cancellations from ' +
+    'the day tabs to BSB ' + ENV + ' without asking first.\n\n' +
+    'If more than ' + AUTO_MAX_CANCELS + ' bookings would be cancelled in one go (for example a tab was deleted), ' +
+    'those cancellations wait until someone confirms them with BSB > Send to BSB.\n\n' +
+    'Each run is recorded on the "' + LOG_SHEET + '" tab. It runs under your Google account.',
+    ui.ButtonSet.OK_CANCEL);
+  if (ok !== ui.Button.OK) return;
+  deleteAutoTriggers_();
+  ScriptApp.newTrigger('autoSync').timeBased().everyMinutes(AUTO_SYNC_MINUTES).create();
+  ui.alert('Automatic sync is on. It runs every ' + AUTO_SYNC_MINUTES + ' minutes.');
+}
+
+function turnOffAutoSync() {
+  const n = deleteAutoTriggers_();
+  SpreadsheetApp.getUi().alert(n ? 'Automatic sync is off.' : 'Automatic sync was not on.');
+}
+
+function deleteAutoTriggers_() {
+  let n = 0;
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'autoSync') { ScriptApp.deleteTrigger(t); n++; }
+  });
+  return n;
+}
+
+// ---- The run ---------------------------------------------------------------
+
+/**
+ * mode: 'check' (mark rows, send nothing), 'send' (confirm in a dialog, then
+ * send) or 'auto' (no dialog; large cancellations held).
+ */
+function run_(mode) {
+  const auto = mode === 'auto';
+  const doPost = mode !== 'check';
+  const t0 = clock_();
+  const ui = auto ? null : SpreadsheetApp.getUi();
+  const say = function (msg) { if (ui) ui.alert(msg); };
   const ss = SpreadsheetApp.getActive();
   const tz = ss.getSpreadsheetTimeZone();
   const now = now_();
   const props = PropertiesService.getScriptProperties();
   const key = props.getProperty(PROP_KEY);
   const calendarId = props.getProperty(PROP_CAL);
-  if (doPost && (!key || !calendarId)) { ui.alert('Set the API key and calendar ID first.'); return; }
+  if (doPost && (!key || !calendarId)) {
+    if (auto) writeLog_([], 'Automatic sync skipped at ' + now.toISOString() + ': set the API key and calendar ID first.', '');
+    else say('Set the API key and calendar ID first.');
+    return;
+  }
 
   const phoneBook = masterPhones_(ss);
   const counts = {
-    ready: 0, placeholder: 0, missing: 0, past: 0, bad: 0, already: 0, byHand: 0,
-    update: 0, replace: 0, cancel: 0, posted: 0, updated: 0, cancelled: 0, failed: 0, notSent: 0,
+    ready: 0, placeholder: 0, missing: 0, past: 0, bad: 0, already: 0, byHand: 0, skippedNote: 0,
+    update: 0, contact: 0, replace: 0, cancel: 0, orphan: 0,
+    posted: 0, updated: 0, contactUpdated: 0, cancelled: 0, failed: 0, notSent: 0, held: 0,
   };
-  const jobs = { create: [], update: [], replace: [], cancel: [] };
+  const jobs = { create: [], update: [], contact: [], replace: [], cancel: [], orphan: [] };
   const bufs = [];
   const warnings = [];
   const idSeen = {};
+  const log = [];
+  const logRow = function (action, tab, row, name, bookingId, result) {
+    log.push([now_(), auto ? 'auto' : 'manual', action, tab, row, name, bookingId || '', String(result || '').substring(0, 500)]);
+  };
+  const reg = registry_(ss, doPost);
 
   const tabs = dayTabs_(now);
   const byDate = {};
@@ -241,13 +342,15 @@ function run_(doPost) {
     for (let i = 0; i < buf.n; i++) {
       const row = buf.display[i];
       const rowNum = i + 2;
-      const where = '"' + sh.getName() + '" row ' + rowNum;
+      const tabName = sh.getName();
+      const where = '"' + tabName + '" row ' + rowNum;
       const rawName = String(row[c.name] || '').trim();
       const status = String(buf.get('BSB Status', i)).trim();
       const live = LIVE.indexOf(status) !== -1;
       const repairId = String(buf.get('BSB Repair ID', i)).trim();
       const bookingId = String(buf.get('BSB Booking ID', i)).trim();
       const storedFp = String(buf.get('BSB Fingerprint', i)).trim();
+      const notes = c.notes === -1 ? '' : String(row[c.notes] || '').trim();
 
       // A row copied with its BSB columns would point at someone else's booking.
       if (repairId) {
@@ -257,13 +360,16 @@ function run_(doPost) {
           idSeen[repairId].dup = true;
           continue;
         }
-        idSeen[repairId] = { where: where, dup: false, buf: buf, i: i };
+        idSeen[repairId] = { where: where, dup: false };
       }
+      if (live && repairId) reg.adopt(repairId, bookingId, tabName, rawName, fpStart_(storedFp, tz));
 
-      // ---- Name cleared ----
-      if (!rawName) {
+      // ---- Name cleared, or a cancel/reschedule note ----
+      const cancelNote = !!rawName && (CANCEL_WORDS.test(notes) || CANCEL_WORDS.test(rawName));
+      if (!rawName || cancelNote) {
         if (!live) {
-          if (status && status !== ST.CANCELLED) buf.set('BSB Status', i, '');
+          if (!rawName) { if (status && status !== ST.CANCELLED) buf.set('BSB Status', i, ''); }
+          else if (status !== ST.CANCELLED && status !== ST.SKIPPED) { buf.set('BSB Status', i, ST.SKIPPED); counts.skippedNote++; }
           continue;
         }
         if (status === ST.REMOVE_BY_HAND) { counts.byHand++; continue; }
@@ -272,7 +378,10 @@ function run_(doPost) {
         if (!bookingId) { buf.set('BSB Status', i, ST.REMOVE_BY_HAND); counts.byHand++; continue; }
         buf.set('BSB Status', i, ST.CANCEL);
         counts.cancel++;
-        jobs.cancel.push({ buf: buf, i: i, bookingId: bookingId, repairId: repairId, kind: 'cancel' });
+        jobs.cancel.push({
+          buf: buf, i: i, bookingId: bookingId, repairId: repairId, kind: 'cancel', tab: tabName, row: rowNum,
+          name: rawName || nameFromFp_(storedFp), why: cancelNote ? 'cancel/reschedule note' : 'name cleared',
+        });
         continue;
       }
 
@@ -286,14 +395,20 @@ function run_(doPost) {
       const hhmm = pad_(time.h) + ':' + pad_(time.m);
       const start = Utilities.parseDate(t.ymd + ' ' + hhmm, tz, 'yyyy-MM-dd HH:mm');
       const end = new Date(start.getTime() + SLOT_MINUTES * 60000);
-      const fp = fingerprint_(rawName, t.ymd, hhmm);
-      const notes = c.notes === -1 ? '' : String(row[c.notes] || '').trim();
       const desc = [
         DESCRIPTION_PREFIX,
         c.veh === -1 ? '' : String(row[c.veh] || '').trim(),
         c.ins === -1 ? '' : String(row[c.ins] || '').trim(),
         notes,
       ].filter(function (s) { return s; }).join(' | ');
+
+      // Contact: Phone column, Name cell, NOTES cell, master tab.
+      const phone = extractPhone_(buf.get('Phone', i)) || extractPhone_(rawName) ||
+        extractPhone_(notes) || phoneBook[nameKey_(rawName)] || '';
+      let email = String(buf.get('Email', i) || '').trim();
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) email = '';
+      const contact = phone || email ? phone + ' ' + email : '';
+      const fp = fingerprint_(rawName, t.ymd, hhmm, desc, contact);
 
       let kind = 'create';
       if (live) {
@@ -303,33 +418,42 @@ function run_(doPost) {
           counts.already++;
           continue;
         }
-        if (storedFp === fp) {
+        const o = fpParts_(storedFp), nw = fpParts_(fp);
+        const coreSame = o.core === nw.core;
+        const descSame = o.d === null || o.d === nw.d;
+        const contactSame = o.c === null || o.c === nw.c || !contact;
+        if (coreSame && descSame && contactSame) {
           if (status !== ST.POSTED) buf.set('BSB Status', i, ST.POSTED); // change was undone
+          if (storedFp !== fp && (o.d === null || o.c === null || !contact)) buf.set('BSB Fingerprint', i, mergeFp_(storedFp, nw, { d: o.d === null, c: o.c === null || !contact }));
           counts.already++;
           continue;
         }
         if (status === ST.UPDATE_BY_HAND) { counts.byHand++; continue; }
         if (start.getTime() < now.getTime()) { counts.past++; continue; }
-        if (!bookingId) { buf.set('BSB Status', i, ST.UPDATE_BY_HAND); counts.byHand++; continue; }
-        buf.set('BSB Status', i, ST.CHANGED);
-        if (fpName_(storedFp) === nameKey_(rawName)) {
-          counts.update++;
-          jobs.update.push({
-            buf: buf, i: i, bookingId: bookingId, repairId: repairId, fp: fp, kind: 'update',
-            body: { startTime: start.toISOString(), endTime: end.toISOString(), description: desc },
-          });
+        const needBooking = !coreSame || !descSame;
+        if (needBooking && !bookingId) { buf.set('BSB Status', i, ST.UPDATE_BY_HAND); counts.byHand++; continue; }
+        if (!coreSame && o.name !== nw.name) {
+          kind = 'replace'; // different person in this booking: cancel it, post a new one
+          buf.set('BSB Status', i, ST.CHANGED);
+        } else {
+          buf.set('BSB Status', i, ST.CHANGED);
+          const base = { buf: buf, i: i, bookingId: bookingId, repairId: repairId, nw: nw, tab: tabName, row: rowNum, name: rawName, start: start };
+          if (needBooking) {
+            counts.update++;
+            jobs.update.push(Object.assign({ kind: 'update', what: coreSame ? 'details' : 'time',
+              body: { startTime: start.toISOString(), endTime: end.toISOString(), description: desc } }, base));
+          }
+          if (!contactSame && repairId) {
+            counts.contact++;
+            jobs.contact.push(Object.assign({ kind: 'contact', phone: phone, email: email }, base));
+          }
           continue;
         }
-        kind = 'replace'; // different person in this booking: cancel it, post a new one
       } else if (start.getTime() < now.getTime()) {
         buf.set('BSB Status', i, ST.PAST); counts.past++; continue;
       }
 
-      // ---- Contact info (new bookings and replacements) ----
-      const phone = extractPhone_(buf.get('Phone', i)) || extractPhone_(rawName) ||
-        extractPhone_(notes) || phoneBook[nameKey_(rawName)] || '';
-      let email = String(buf.get('Email', i) || '').trim();
-      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) email = '';
+      // ---- New bookings and replacements ----
       const placeholder = !phone && !email && !!PLACEHOLDER_EMAIL_DOMAIN;
       if (!phone && !email && !placeholder) {
         if (kind === 'replace') buf.set('BSB Response', i, 'New name needs a phone or email before the booking can be replaced.');
@@ -341,7 +465,7 @@ function run_(doPost) {
 
       const job = {
         buf: buf, i: i, fp: fp, kind: kind, bookingId: bookingId, repairId: repairId,
-        phone: phone, email: email, placeholder: placeholder, name: rawName,
+        phone: phone, email: email, placeholder: placeholder, name: rawName, tab: tabName, row: rowNum, start: start,
         bookingInfo: { calendarId: calendarId, startTime: start.toISOString(), endTime: end.toISOString(), description: desc },
       };
       if (kind === 'replace') { counts.replace++; jobs.replace.push(job); continue; }
@@ -356,15 +480,41 @@ function run_(doPost) {
   Object.keys(jobs).forEach(function (k) {
     jobs[k] = jobs[k].filter(function (j) { return !(j.repairId && idSeen[j.repairId] && idSeen[j.repairId].dup); });
   });
+
+  // ---- Bookings whose row or tab is gone ----
+  const elsewhere = repairIdsOutsideDayTabs_(ss, tabs);
+  reg.liveEntries().forEach(function (e) {
+    if (idSeen[e.repairId]) return;
+    if (elsewhere[e.repairId]) {
+      warnings.push('Booking for ' + (e.name || e.repairId) + ' is on the tab "' + elsewhere[e.repairId] +
+        '", whose name has no date. Rename the tab (e.g. "12-14 Mon") or BSB will not be kept up to date.');
+      return;
+    }
+    if (e.start && e.start.getTime() < now.getTime()) { reg.set(e.repairId, { state: 'ENDED' }); return; }
+    if (!e.bookingId) {
+      warnings.push('The row for ' + (e.name || e.repairId) + (e.start ? ' (' + e.start.toISOString() + ')' : '') +
+        ' was deleted, and BSB gave no booking ID to cancel it with. Remove it in BSB by hand.');
+      reg.set(e.repairId, { state: ST.REMOVE_BY_HAND });
+      logRow('REMOVE IN BSB BY HAND', e.tab, '', e.name, '', 'Row deleted from the sheet');
+      counts.byHand++;
+      return;
+    }
+    counts.orphan++;
+    jobs.orphan.push({ kind: 'orphan', bookingId: e.bookingId, repairId: e.repairId, tab: e.tab, name: e.name, why: 'row or tab deleted' });
+  });
+
   bufs.forEach(function (b) { b.flush(); });
 
   const summary = function () {
     const lines = [
       'New bookings ready: ' + counts.ready + ' (' + counts.placeholder + ' with a placeholder email)',
-      'Changed time or date: ' + counts.update,
+      'Changed time, date or details: ' + counts.update,
+      'Changed phone or email: ' + counts.contact,
       'Different name in a booked slot (cancel + new): ' + counts.replace,
-      'Removed from the sheet (cancel): ' + counts.cancel,
+      'Name cleared or cancel/reschedule note (cancel): ' + counts.cancel,
+      'Row or tab deleted (cancel): ' + counts.orphan,
       'Needs phone or email: ' + counts.missing,
+      'Not sent (cancel/reschedule note): ' + counts.skippedNote,
       'Fix in BSB by hand: ' + counts.byHand,
       'Already in BSB, unchanged: ' + counts.already,
       'In the past: ' + counts.past,
@@ -373,28 +523,55 @@ function run_(doPost) {
     return lines.join('\n') + (warnings.length ? '\n\nWARNINGS\n' + warnings.join('\n') : '');
   };
 
-  if (!doPost) { ui.alert('Check complete (nothing sent).\n\n' + summary()); return; }
-  const total = jobs.create.length + jobs.update.length + jobs.replace.length + jobs.cancel.length;
-  if (!total) { ui.alert('Nothing to send.\n\n' + summary()); return; }
-  const ok = ui.alert('Send ' + total + ' change(s) to BSB ' + ENV + '?\n\n' +
-    jobs.create.length + ' new booking(s)\n' + jobs.update.length + ' time change(s)\n' +
-    jobs.replace.length + ' replacement(s)\n' + jobs.cancel.length + ' cancellation(s)\n\n' + summary(),
-    ui.ButtonSet.OK_CANCEL);
-  if (ok !== ui.Button.OK) return;
+  if (!doPost) { reg.save(); say('Check complete (nothing sent).\n\n' + summary()); return; }
+
+  // Cancellations in an automatic run are held when there are too many.
+  let heldNote = '';
+  const destructive = jobs.cancel.length + jobs.replace.length + jobs.orphan.length;
+  if (auto && destructive > AUTO_MAX_CANCELS) {
+    counts.held = destructive;
+    heldNote = destructive + ' cancellation(s) are waiting for a person to confirm (more than ' + AUTO_MAX_CANCELS +
+      ' at once). Check the day tabs, then use BSB > Send to BSB.';
+    jobs.cancel.concat(jobs.replace).forEach(function (j) { logRow('HELD', j.tab, j.row, j.name, j.bookingId, 'Cancellation waiting for confirmation'); });
+    jobs.orphan.forEach(function (j) { logRow('HELD', j.tab, '', j.name, j.bookingId, 'Row deleted; cancellation waiting for confirmation'); });
+    jobs.cancel = []; jobs.replace = []; jobs.orphan = [];
+  }
+
+  const total = jobs.create.length + jobs.update.length + jobs.contact.length + jobs.replace.length +
+    jobs.cancel.length + jobs.orphan.length;
+  if (!total) {
+    reg.save();
+    if (auto) writeLog_(log, 'Automatic sync ' + now.toISOString() + ': nothing to send. ' + oneLine_(counts, warnings), heldNote);
+    else say('Nothing to send.\n\n' + summary());
+    return;
+  }
+  if (!auto) {
+    const ok = ui.alert('Send ' + total + ' change(s) to BSB ' + ENV + '?\n\n' +
+      jobs.create.length + ' new booking(s)\n' + jobs.update.length + ' time/date/detail change(s)\n' +
+      jobs.contact.length + ' phone/email change(s)\n' + jobs.replace.length + ' replacement(s)\n' +
+      (jobs.cancel.length + jobs.orphan.length) + ' cancellation(s)\n\n' + summary(),
+      ui.ButtonSet.OK_CANCEL);
+    if (ok !== ui.Button.OK) { reg.save(); return; }
+  }
 
   const api = apiClient_(key, t0, bufs);
-  const stamp = function (j) { j.buf.set('BSB Posted At', j.i, now_()); };
-  const fail = function (j, r) {
-    j.buf.set('BSB Response', j.i, r.code ? 'ERROR ' + r.code + ': ' + r.body : 'ERROR: ' + r.body);
+  const stamp = function (j) { if (j.buf) j.buf.set('BSB Posted At', j.i, now_()); };
+  const fail = function (j, r, action) {
+    const msg = r.code ? 'ERROR ' + r.code + ': ' + r.body : 'ERROR: ' + r.body;
+    if (j.buf) j.buf.set('BSB Response', j.i, msg);
+    logRow('ERROR (' + action + ')', j.tab, j.row || '', j.name, j.bookingId, msg);
     counts.failed++;
   };
 
-  // 1. Cancellations, and the cancel half of each replacement.
+  // 1. Cancellations, deleted rows, and the cancel half of each replacement.
   const toCreate = jobs.create.slice();
-  api.run(jobs.cancel.concat(jobs.replace), function (j) {
+  api.run(jobs.cancel.concat(jobs.replace, jobs.orphan), function (j) {
     return { method: 'post', path: '/bookings/' + encodeURIComponent(j.bookingId), body: { cancelNote: CANCEL_NOTE } };
   }, function (j, r) {
-    if (!r.ok) { fail(j, r); return; }
+    if (!r.ok) { fail(j, r, 'cancel'); return; }
+    reg.set(j.repairId, { state: 'CANCELLED' });
+    logRow(j.kind === 'replace' ? 'CANCELLED (name replaced)' : 'CANCELLED (' + j.why + ')', j.tab, j.row || '', j.name || '', j.bookingId, r.body);
+    if (j.kind === 'orphan') { counts.cancelled++; return; }
     j.buf.set('BSB Status', j.i, ST.CANCELLED);
     j.buf.set('BSB Response', j.i, 'Cancelled booking ' + j.bookingId + ' (repair ' + j.repairId + '). ' + r.body);
     j.buf.set('BSB Repair ID', j.i, '');
@@ -404,12 +581,12 @@ function run_(doPost) {
     if (j.kind === 'replace') { j.repairId = ''; toCreate.push(j); } else counts.cancelled++;
   });
 
-  // 2. Time/date changes: GET for updatedAt, then PUT.
+  // 2. Time/date/detail changes: GET for updatedAt, then PUT.
   const toPut = [];
   api.run(jobs.update, function (j) {
     return { method: 'get', path: '/bookings/' + encodeURIComponent(j.bookingId) };
   }, function (j, r) {
-    if (!r.ok) { fail(j, r); return; }
+    if (!r.ok) { fail(j, r, 'update'); return; }
     j.updatedAt = deepFind_(parseJson_(r.body), 'updatedAt');
     toPut.push(j);
   });
@@ -419,15 +596,41 @@ function run_(doPost) {
     if (BOOKING_OVERRIDE) body.isOverride = true;
     return { method: 'put', path: '/bookings/' + encodeURIComponent(j.bookingId), body: body };
   }, function (j, r) {
-    if (!r.ok) { fail(j, r); return; }
-    j.buf.set('BSB Status', j.i, ST.POSTED);
-    j.buf.set('BSB Fingerprint', j.i, j.fp);
+    if (!r.ok) { fail(j, r, 'update'); return; }
+    const cur = String(j.buf.get('BSB Fingerprint', j.i));
+    j.buf.set('BSB Fingerprint', j.i, mergeFp_(cur, j.nw, { core: true, d: true }));
     j.buf.set('BSB Response', j.i, r.body);
     stamp(j);
+    reg.set(j.repairId, { tab: j.tab, start: j.start, name: j.name });
+    logRow(j.what === 'time' ? 'MOVED' : 'DETAILS UPDATED', j.tab, j.row, j.name, j.bookingId, r.body);
     counts.updated++;
   });
 
-  // 3. New bookings, and the new half of each replacement. Repair IDs are
+  // 3. Phone/email changes: update the repair record (no new booking).
+  api.run(jobs.contact, function (j) {
+    const person = splitName_(j.name);
+    return {
+      method: 'post', root: true, path: '/v0.1/repair',
+      body: {
+        customerInfo: {
+          firstName: person.first, lastName: person.last,
+          phoneNums: j.phone ? [{ phoneNum: j.phone, phoneNumExtension: '', type: 'CP' }] : [],
+          emails: j.email ? [{ email: j.email, type: 'EM' }] : [],
+        },
+        repairInfo: { id: j.repairId },
+      },
+    };
+  }, function (j, r) {
+    if (!r.ok) { fail(j, r, 'phone/email'); return; }
+    const cur = String(j.buf.get('BSB Fingerprint', j.i));
+    j.buf.set('BSB Fingerprint', j.i, mergeFp_(cur, j.nw, { c: true }));
+    j.buf.set('BSB Response', j.i, r.body);
+    stamp(j);
+    logRow('PHONE/EMAIL UPDATED', j.tab, j.row, j.name, j.bookingId, r.body);
+    counts.contactUpdated++;
+  });
+
+  // 4. New bookings, and the new half of each replacement. Repair IDs are
   // written to the sheet before sending, so a rerun reuses the same ID.
   toCreate.forEach(function (j) {
     if (!j.repairId) { j.repairId = Utilities.getUuid(); j.buf.set('BSB Repair ID', j.i, j.repairId); }
@@ -458,6 +661,7 @@ function run_(doPost) {
       j.buf.set('BSB Status', j.i, r.code ? 'ERROR ' + r.code : 'ERROR');
       j.buf.set('BSB Response', j.i, r.body);
       stamp(j);
+      logRow('ERROR (new booking)', j.tab, j.row, j.name, '', (r.code ? 'ERROR ' + r.code + ': ' : 'ERROR: ') + r.body);
       counts.failed++;
       return;
     }
@@ -467,22 +671,47 @@ function run_(doPost) {
     j.buf.set('BSB Fingerprint', j.i, j.fp);
     j.buf.set('BSB Response', j.i, r.body);
     stamp(j);
+    reg.set(j.repairId, { bookingId: bid ? String(bid) : '', tab: j.tab, start: j.start, name: j.name, state: 'LIVE' });
+    logRow(j.kind === 'replace' ? 'NEW (replacing)' : 'NEW', j.tab, j.row, j.name, bid ? String(bid) : '', r.body);
     counts.posted++;
   });
+
+  // Rows whose changes all went through: back to POSTED.
+  const hadContact = {}, hadUpdate = {};
+  jobs.contact.forEach(function (j) { hadContact[j.tab + '!' + j.i] = true; });
+  jobs.update.forEach(function (j) { hadUpdate[j.tab + '!' + j.i] = true; });
+  jobs.update.concat(jobs.contact).forEach(function (j) {
+    const k = j.tab + '!' + j.i;
+    const o = fpParts_(String(j.buf.get('BSB Fingerprint', j.i)));
+    const updOk = !hadUpdate[k] || (o.core === j.nw.core && o.d === j.nw.d);
+    const conOk = !hadContact[k] || o.c === j.nw.c;
+    if (updOk && conOk) j.buf.set('BSB Status', j.i, ST.POSTED);
+  });
+
   counts.notSent = api.skipped;
   bufs.forEach(function (b) { b.flush(); });
+  reg.save();
 
-  ui.alert('Done.\nNew bookings: ' + counts.posted + '\nTime changes: ' + counts.updated +
-    '\nCancelled: ' + counts.cancelled + '\nErrors: ' + counts.failed +
+  const doneMsg = 'New bookings: ' + counts.posted + '\nTime/date/detail changes: ' + counts.updated +
+    '\nPhone/email changes: ' + counts.contactUpdated + '\nCancelled: ' + counts.cancelled + '\nErrors: ' + counts.failed +
     (counts.notSent ? '\n\nNot sent (ran out of time): ' + counts.notSent + '. Run Send to BSB again.' : '') +
-    (counts.failed ? '\n\nSee the BSB Response column on rows with errors.' : ''));
+    (counts.failed ? '\n\nSee the BSB Response column and the "' + LOG_SHEET + '" tab.' : '');
+  writeLog_(log, (auto ? 'Automatic sync ' : 'Manual send ') + now.toISOString() + ': ' + doneMsg.replace(/\n+/g, '; ') +
+    (warnings.length ? ' Warnings: ' + warnings.length + '.' : ''), [heldNote].concat(warnings).filter(function (s) { return s; }).join('\n'));
+  say('Done.\n' + doneMsg);
+}
+
+function oneLine_(counts, warnings) {
+  return 'needs phone/email ' + counts.missing + ', fix by hand ' + counts.byHand + ', bad time ' + counts.bad +
+    (warnings.length ? ', warnings ' + warnings.length : '') + '.';
 }
 
 /**
  * Sends requests in parallel batches. run(jobs, build, done): build(job) ->
- * {method, path, body}; done(job, {ok, code, body}). Flushes the sheet before
- * each batch (so repair IDs are saved before they are sent) and stops starting
- * batches once the time budget is spent.
+ * {method, path, body, root}; done(job, {ok, code, body}). Paths are under
+ * /open-api/v1 unless root is set (then under /open-api). Flushes the sheet
+ * before each batch (so repair IDs are saved before they are sent) and stops
+ * starting batches once the time budget is spent.
  */
 function apiClient_(key, t0, bufs) {
   const self = { skipped: 0 };
@@ -494,7 +723,7 @@ function apiClient_(key, t0, bufs) {
       const reqs = chunk.map(function (j) {
         const b = build(j);
         const r = {
-          url: BASE_URLS[ENV] + b.path, method: b.method,
+          url: (b.root ? apiRoot_() : BASE_URLS[ENV]) + b.path, method: b.method,
           headers: { 'X-Booster-API-Key': key }, muteHttpExceptions: true,
         };
         if (b.body) { r.contentType = 'application/json'; r.payload = JSON.stringify(b.body); }
@@ -520,9 +749,106 @@ function apiClient_(key, t0, bufs) {
   return self;
 }
 
+function apiRoot_() { return BASE_URLS[ENV].replace(/\/v1$/, ''); }
+
 function asResult_(res) {
   const code = res.getResponseCode();
   return { ok: code >= 200 && code < 300, code: code, body: res.getContentText() };
+}
+
+// ---- Registry and log --------------------------------------------------------
+
+/**
+ * Hidden tab listing every booking the script has made, so a booking whose
+ * row (or whole tab) was deleted can still be found and cancelled.
+ * Columns: Repair ID, Booking ID, Start, Tab, Customer, State, Updated.
+ */
+function registry_(ss, create) {
+  const HEAD = ['Repair ID', 'Booking ID', 'Start', 'Tab', 'Customer', 'State', 'Updated'];
+  let sh = ss.getSheetByName(REGISTRY_SHEET);
+  const map = {};
+  const order = [];
+  if (sh && sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, HEAD.length).getValues().forEach(function (r) {
+      const id = String(r[0] || '').trim();
+      if (!id || map[id]) return;
+      const start = r[2] instanceof Date ? r[2] : (r[2] ? new Date(r[2]) : null);
+      map[id] = { repairId: id, bookingId: String(r[1] || ''), start: start && !isNaN(start) ? start : null,
+        tab: String(r[3] || ''), name: String(r[4] || ''), state: String(r[5] || ''), updated: r[6] || '' };
+      order.push(id);
+    });
+  }
+  let dirty = false;
+  const self = {
+    set: function (id, fields) {
+      if (!id) return;
+      let e = map[id];
+      if (!e) { e = map[id] = { repairId: id, bookingId: '', start: null, tab: '', name: '', state: 'LIVE', updated: '' }; order.push(id); }
+      Object.keys(fields).forEach(function (k) { if (fields[k] !== undefined && fields[k] !== null) e[k] = fields[k]; });
+      e.updated = now_();
+      dirty = true;
+    },
+    /** Live row seen on a day tab: make sure it is listed. */
+    adopt: function (id, bookingId, tab, name, start) {
+      const e = map[id];
+      if (e && e.state === 'LIVE' && e.bookingId === bookingId && e.tab === tab) return;
+      self.set(id, { bookingId: bookingId, tab: tab, name: name || (e && e.name) || '', start: start || (e && e.start), state: 'LIVE' });
+    },
+    liveEntries: function () { return order.map(function (id) { return map[id]; }).filter(function (e) { return e.state === 'LIVE'; }); },
+    save: function () {
+      if (!dirty) return;
+      if (!sh) { if (!create) return; sh = ss.insertSheet(REGISTRY_SHEET); sh.hideSheet(); }
+      const rows = [HEAD].concat(order.map(function (id) {
+        const e = map[id];
+        return [e.repairId, e.bookingId, e.start || '', e.tab, e.name, e.state, e.updated];
+      }));
+      sh.clearContents();
+      sh.getRange(1, 1, rows.length, HEAD.length).setNumberFormat('@');
+      sh.getRange(2, 3, Math.max(rows.length - 1, 1), 1).setNumberFormat('yyyy-mm-dd hh:mm');
+      sh.getRange(1, 1, rows.length, HEAD.length).setValues(rows);
+      dirty = false;
+    },
+  };
+  return self;
+}
+
+/** Repair IDs found on tabs that have BSB columns but no date in their name. */
+function repairIdsOutsideDayTabs_(ss, tabs) {
+  const day = {};
+  tabs.forEach(function (t) { day[t.sheet.getName()] = true; });
+  const out = {};
+  ss.getSheets().forEach(function (sh) {
+    const name = sh.getName();
+    if (day[name] || name === REGISTRY_SHEET || name === LOG_SHEET || sh.getLastRow() < 2) return;
+    const head = sh.getRange(1, 1, 1, Math.max(sh.getLastColumn(), 1)).getDisplayValues()[0];
+    const c = findCol_(head, 'BSB Repair ID');
+    if (c === -1) return;
+    sh.getRange(2, c + 1, sh.getLastRow() - 1, 1).getDisplayValues().forEach(function (r) {
+      const id = String(r[0]).trim();
+      if (id) out[id] = name;
+    });
+  });
+  return out;
+}
+
+/**
+ * "BSB Sync Log" tab: A1 last run, A2 anything waiting for a person, then one
+ * row per action, newest first, LOG_KEEP rows kept.
+ */
+function writeLog_(entries, status, attention) {
+  const ss = SpreadsheetApp.getActive();
+  const HEAD = ['When', 'Run', 'Action', 'Tab', 'Row', 'Customer', 'Booking ID', 'BSB answer'];
+  const sh = ss.getSheetByName(LOG_SHEET) || ss.insertSheet(LOG_SHEET);
+  let old = [];
+  if (sh.getLastRow() > 3) old = sh.getRange(4, 1, sh.getLastRow() - 3, HEAD.length).getValues();
+  const rows = entries.slice().reverse().concat(old).slice(0, LOG_KEEP);
+  sh.clearContents();
+  sh.getRange(1, 1, 3, HEAD.length).setValues([
+    [status, '', '', '', '', '', '', ''],
+    [attention ? 'NEEDS ATTENTION: ' + attention : '', '', '', '', '', '', '', ''],
+    HEAD,
+  ]);
+  if (rows.length) sh.getRange(4, 1, rows.length, HEAD.length).setValues(rows);
 }
 
 /** Menu: after fixing a booking in BSB by hand, clear the flag on selected rows. */
@@ -531,8 +857,10 @@ function markFixedByHand() {
   const sh = SpreadsheetApp.getActiveSheet();
   const tab = dayTabs_(now_()).filter(function (t) { return t.sheet.getName() === sh.getName(); })[0];
   if (!tab) { ui.alert('Select rows on a day tab first.'); return; }
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
   const range = sh.getActiveRange();
   const buf = tabBuf_(sh);
+  const reg = registry_(SpreadsheetApp.getActive(), true);
   let n = 0;
   for (let r = range.getRow(); r < range.getRow() + range.getNumRows(); r++) {
     const i = r - 2;
@@ -542,11 +870,15 @@ function markFixedByHand() {
       const time = parseTime_(buf.display[i][0]);
       const name = String(buf.display[i][buf.cols.name] || '').trim();
       if (!time || !name) continue;
-      buf.set('BSB Fingerprint', i, fingerprint_(name, tab.ymd, pad_(time.h) + ':' + pad_(time.m)));
+      const hhmm = pad_(time.h) + ':' + pad_(time.m);
+      buf.set('BSB Fingerprint', i, fingerprint_(name, tab.ymd, hhmm));
       buf.set('BSB Status', i, ST.POSTED);
       buf.set('BSB Response', i, 'Marked as updated in BSB by hand.');
+      reg.set(String(buf.get('BSB Repair ID', i)), { tab: sh.getName(), name: name,
+        start: Utilities.parseDate(tab.ymd + ' ' + hhmm, tz, 'yyyy-MM-dd HH:mm') });
       n++;
     } else if (status === ST.REMOVE_BY_HAND) {
+      reg.set(String(buf.get('BSB Repair ID', i)), { state: 'CANCELLED' });
       buf.set('BSB Status', i, ST.CANCELLED);
       buf.set('BSB Response', i, 'Marked as removed in BSB by hand (was repair ' + buf.get('BSB Repair ID', i) + ').');
       buf.set('BSB Repair ID', i, '');
@@ -556,6 +888,7 @@ function markFixedByHand() {
     }
   }
   buf.flush();
+  reg.save();
   ui.alert(n ? 'Cleared ' + n + ' row(s).' : 'No selected row says "' + ST.UPDATE_BY_HAND + '" or "' + ST.REMOVE_BY_HAND + '".');
 }
 
@@ -656,13 +989,44 @@ function masterPhones_(ss) {
   return book;
 }
 
-/** name key | date | time, e.g. "carter sam|2026-12-08|08:30". */
-function fingerprint_(name, ymd, hhmm) { return nameKey_(name) + '|' + ymd + '|' + hhmm; }
-function fpName_(fp) { return String(fp).split('|')[0]; }
+/**
+ * What was last sent for a row: name key | date | time | d<description hash>
+ * | c<contact hash>, e.g. "carter sam|2026-12-08|08:30|d1x9k2|c0f3ab".
+ * Rows sent by the first version have only the first three parts.
+ */
+function fingerprint_(name, ymd, hhmm, desc, contact) {
+  return nameKey_(name) + '|' + ymd + '|' + hhmm +
+    (desc === undefined ? '' : '|d' + hash_(desc)) + (contact === undefined ? '' : '|c' + hash_(contact));
+}
+function fpParts_(fp) {
+  const p = String(fp || '').split('|');
+  const out = { name: p[0] || '', core: p.slice(0, 3).join('|'), d: null, c: null };
+  p.slice(3).forEach(function (x) {
+    if (x[0] === 'd') out.d = x.slice(1);
+    else if (x[0] === 'c') out.c = x.slice(1);
+  });
+  return out;
+}
+/** Take the parts flagged in `which` from `nw`, the rest from `cur`. */
+function mergeFp_(cur, nw, which) {
+  const o = fpParts_(cur);
+  const core = which.core || !o.core.replace(/\|/g, '') ? nw.core : o.core;
+  const d = which.d ? nw.d : o.d;
+  const c = which.c ? nw.c : o.c;
+  return core + (d === null ? '' : '|d' + d) + (c === null ? '' : '|c' + c);
+}
+function nameFromFp_(fp) { return fpParts_(fp).name; }
 function fpStart_(fp, tz) {
   const p = String(fp).split('|');
-  if (p.length !== 3 || !p[1] || !p[2]) return null;
+  if (p.length < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(p[1]) || !/^\d{2}:\d{2}$/.test(p[2])) return null;
   return Utilities.parseDate(p[1] + ' ' + p[2], tz, 'yyyy-MM-dd HH:mm');
+}
+/** Short, stable hash of a string (FNV-1a, base 36). */
+function hash_(s) {
+  s = String(s || '');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36);
 }
 
 function parseJson_(s) { try { return JSON.parse(s); } catch (e) { return null; } }
@@ -704,9 +1068,9 @@ function lastHeaderCol_(header) {
 }
 function pad_(n) { return (n < 10 ? '0' : '') + n; }
 
-/** "8:00 am", "1:30 PM", "8:00:00 AM", "8am", "13:30" -> {h, m} in 24h. */
+/** "8:00 am", "1:30 PM", "8:00:00 AM", "8am", "13:30", "10;30AM" -> {h, m} in 24h. */
 function parseTime_(v) {
-  const s = String(v || '').trim();
+  const s = String(v || '').trim().replace(/;/g, ':');
   let m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(?:([ap])\.?\s*m?\.?)?$/i);
   if (!m) {
     m = s.match(/^(\d{1,2})\s*([ap])\.?\s*m?\.?$/i);

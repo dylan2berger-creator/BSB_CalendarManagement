@@ -44,6 +44,7 @@ class Sheet {
   getMaxRows() { return this.maxRows; }
   insertColumnsAfter(after, n) { this.maxCols += n; }
   hideColumns(c) { this.hidden[c] = true; }
+  hideSheet() { this.sheetHidden = true; return this; }
   clearContents() { this.rows = []; }
   getRange(r, c, nr, nc) {
     if (nr === undefined) nr = 1;
@@ -110,7 +111,10 @@ function makeUi(env) {
   return {
     Button: Button,
     ButtonSet: { OK: 'OK', OK_CANCEL: 'OK_CANCEL', YES_NO: 'YES_NO' },
-    alert: function (msg, buttons) {
+    alert: function (msg) {
+      // alert(message), alert(message, buttons) or alert(title, message, buttons)
+      const buttons = arguments.length > 1 ? arguments[arguments.length - 1] : undefined;
+      if (arguments.length === 3) msg = arguments[0] + '\n' + arguments[1];
       env.alerts.push(String(msg));
       if (buttons === 'OK_CANCEL') return env.confirm === false ? Button.CANCEL : Button.OK;
       return Button.OK;
@@ -174,6 +178,7 @@ function makeBsb(env) {
       { id: 'cal_body2', name: 'Body Drop-offs', description: '' }],
     bookings: {},       // bookingId -> {repairId, startTime, endTime, description, cancelled, updatedAt, customerInfo}
     repairs: {},        // repairId -> count of POSTs
+    contactUpdates: [], // POST /v0.1/repair bodies
     requests: [],       // every request, in order
     returnBookingId: true,
     failNext: [],       // [{match: fn(req) -> bool, code, body}]
@@ -190,9 +195,14 @@ function makeBsb(env) {
   bsb.handle = function (url, params) {
     params = params || {};
     const method = String(params.method || 'get').toUpperCase();
-    const base = env.baseUrl;
-    if (url.indexOf(base) !== 0) throw new Error('mock: unexpected host ' + url);
-    const path = url.slice(base.length);
+    const root = env.apiRoot;
+    if (url.indexOf(root) !== 0) throw new Error('mock: unexpected host ' + url);
+    let path = url.slice(root.length);
+    const v01 = path === '/v0.1/repair';
+    if (!v01) {
+      if (path.indexOf('/v1/') !== 0) return respond(404, { message: 'Not found' });
+      path = path.slice(3);
+    }
     const body = params.payload ? JSON.parse(params.payload) : null;
     const req = { method: method, path: path, body: body, headers: params.headers || {} };
     bsb.requests.push(req);
@@ -203,6 +213,14 @@ function makeBsb(env) {
     if ((params.headers || {})['X-Booster-API-Key'] !== bsb.key) return respond(401, { message: 'Unauthorized' });
     if (body && params.contentType !== 'application/json') return v400([{ path: '', message: 'content type' }]);
 
+    if (v01) {
+      if (method !== 'POST') return respond(404, { message: 'Not found' });
+      const ci = body.customerInfo, ri = body.repairInfo;
+      if (!ci || !ri || !UUID_RE.test(ri.id || '')) return v400([{ path: 'repairInfo.id', message: 'required' }]);
+      if (!Array.isArray(ci.phoneNums) || !Array.isArray(ci.emails)) return v400([{ path: 'customerInfo', message: 'phoneNums and emails required' }]);
+      bsb.contactUpdates.push({ repairId: ri.id, customerInfo: ci });
+      return respond(200, { data: { message: 'Repair record request acknowledged' } });
+    }
     if (method === 'GET' && path === '/calendars') {
       return respond(200, { data: { openApiBookingCalendars: bsb.calendars } });
     }
@@ -269,7 +287,9 @@ function makeEnv(sheets, opts) {
   opts = opts || {};
   const env = {
     alerts: [], promptAnswers: [], confirm: true, logs: [],
-    baseUrl: 'https://stg.us-east-1.api.bodyshopbooster.com/open-api/v1',
+    apiRoot: 'https://stg.us-east-1.api.bodyshopbooster.com/open-api',
+    noUi: false,         // true inside a time-driven trigger
+    triggers: [],
     clockMs: 0,
     lockBusy: false,
     fetchCalls: 0, fetchAllCalls: 0,
@@ -284,7 +304,10 @@ function makeEnv(sheets, opts) {
       getActive: function () { return env.ss; },
       getActiveSpreadsheet: function () { return env.ss; },
       getActiveSheet: function () { return env.ss.active ? env.ss.active.sheet : env.ss.sheets[0]; },
-      getUi: function () { return env.ui; },
+      getUi: function () {
+        if (env.noUi) throw new Error('Cannot call SpreadsheetApp.getUi() from this context.');
+        return env.ui;
+      },
       flush: function () {},
     },
     PropertiesService: {
@@ -309,6 +332,22 @@ function makeEnv(sheets, opts) {
       },
     },
     Utilities: makeUtilities(),
+    ScriptApp: {
+      newTrigger: function (fn) {
+        const t = { fn: fn, minutes: null, getHandlerFunction: function () { return fn; } };
+        const b = {
+          timeBased: function () { return b; },
+          everyMinutes: function (m) {
+            if ([1, 5, 10, 15, 30].indexOf(m) === -1) throw new Error('everyMinutes: 1, 5, 10, 15 or 30');
+            t.minutes = m; return b;
+          },
+          create: function () { env.triggers.push(t); return t; },
+        };
+        return b;
+      },
+      getProjectTriggers: function () { return env.triggers.slice(); },
+      deleteTrigger: function (t) { env.triggers = env.triggers.filter(function (x) { return x !== t; }); },
+    },
     Logger: { log: function () { env.logs.push(Array.prototype.join.call(arguments, ' ')); } },
     console: {
       log: function () { env.logs.push(Array.prototype.join.call(arguments, ' ')); },
