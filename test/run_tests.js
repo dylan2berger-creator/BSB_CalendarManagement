@@ -44,18 +44,33 @@ function load(opts) {
   const ctx = vm.createContext(Object.assign({}, env.globals));
   vm.runInContext(src, ctx, { filename: 'bsb_hail_schedule.gs' });
   const g = {};
-  ['onOpen', 'prepareDayTabs', 'setApiKey', 'setCalendarId', 'listCalendars', 'checkRows', 'postBookings',
-    'markFixedByHand', 'tabDate_', 'parseTime_', 'splitName_', 'extractPhone_', 'nameKey_', 'fingerprint_',
+  ['onOpen', 'setUpHub', 'prepareShopWorkbooks', 'setApiKey', 'setAlertEmail', 'listCalendars', 'checkRows', 'postBookings',
+    'postOneShop', 'tabDate_', 'parseTime_', 'splitName_', 'extractPhone_', 'nameKey_', 'fingerprint_',
     'masterPhones_', 'deepFind_', 'loadCalendarSlots', 'saveCalendarSlots'].forEach(function (f) { g[f] = ctx[f]; });
   env.now = opts.now || zoned(2026, 12, 8, 7, 0, TZ); // Tue Dec 8 2026, 7:00 am, before the first slot
   ctx.now_ = function () { return new Date(env.now.getTime()); };
   ctx.clock_ = function () { return env.clockMs; };
   env.g = g;
   env.ctx = ctx;
-  if (opts.setup !== false) {
-    env.props.BSB_API_KEY = env.bsb.key;
-    env.props.BSB_CALENDAR_ID = 'cal_hail1';
-  }
+  // Hub with one shop: the sample workbook (env.ss).
+  env.addShop = function (name, book, o) {
+    o = o || {};
+    const sh = env.hub.getSheetByName('BSB Shops') || env.hub.insertSheet('BSB Shops');
+    if (!sh.getLastRow()) ['Shop', 'Workbook', 'BSB environment', 'Calendar ID', 'On'].forEach(function (h, i) { sh.set(1, i + 1, h); });
+    const r = sh.getLastRow() + 1;
+    sh.set(r, 1, name); sh.set(r, 2, book.getUrl()); sh.set(r, 3, o.env || 'STAGING');
+    sh.set(r, 4, o.calendarId === undefined ? 'cal_hail1' : o.calendarId); sh.set(r, 5, o.on === false ? 'No' : 'Yes');
+    if (o.key !== null) env.props['BSB_API_KEY:' + book.getId()] = o.key || env.bsb.key;
+    return r;
+  };
+  env.setKey = function (v) { env.props['BSB_API_KEY:' + env.ss.getId()] = v; };
+  if (opts.setup !== false) env.addShop('Yukon', env.ss);
+  env.addSecondShop = function (o) {
+    const book = env.addBook(JSON.parse(JSON.stringify(WORKBOOK)), 'shopMustang00000000000000', o && o.tz);
+    env.bsb.otherKeys.push('key-two');
+    env.addShop('Mustang', book, Object.assign({ calendarId: 'cal_m1', key: 'key-two' }, o || {}));
+    return book;
+  };
   env.check = function () { env.alerts.length = 0; g.checkRows(); return env.alerts[env.alerts.length - 1]; };
   env.post = function () { env.alerts.length = 0; env.clockMs = 0; g.postBookings(); return env.alerts.slice(); };
   env.reqs = function (method, re) {
@@ -201,8 +216,8 @@ test('prepare day tabs: adds columns once, to the right, hides fingerprint', fun
     while (h.length && !h[h.length - 1].trim()) h.pop();
     return h;
   });
-  env.g.prepareDayTabs();
-  env.g.prepareDayTabs();
+  env.g.prepareShopWorkbooks();
+  env.g.prepareShopWorkbooks();
   env.ss.sheets.forEach(function (sh, k) {
     const h = sh.header();
     // existing headers untouched
@@ -223,7 +238,7 @@ test('prepare: adds grid columns when the sheet is narrow, skips stray data colu
   const sh = env.ss.sheet('Fri 12-18');
   sh.maxCols = 6;
   sh.set(10, 6, 'stray note');
-  env.g.prepareDayTabs();
+  env.g.prepareShopWorkbooks();
   assert.strictEqual(sh.col('Phone'), 7, 'starts after the stray data in F');
   assert(sh.getMaxColumns() >= 14);
   assert.strictEqual(sh.val(10, 6), 'stray note');
@@ -321,7 +336,9 @@ test('placeholder emails on: unique per booking, stable across reruns', function
 test('post: booking IDs, fingerprints, statuses stored; second run sends nothing', function () {
   const env = load({ placeholder: true });
   const alerts = env.post();
-  assert(/Send 20 change\(s\) to BSB STAGING/.test(alerts.find(function (a) { return /^Send/.test(a); })));
+  const confirm = alerts.find(function (a) { return /^Send/.test(a); });
+  assert(/^Send 20 change\(s\) to BSB\?/.test(confirm), confirm);
+  assert(/== Yukon \(STAGING\) ==\n20 new booking/.test(confirm), confirm);
   assert(/New bookings: 20/.test(lastAlert(env)));
   const tue = env.ss.sheet('Tues 12-8');
   const r = ROW.t8_comma;
@@ -523,10 +540,11 @@ test('no booking ID returned: changes and removals are flagged for hand edits', 
   assert.strictEqual(env.bsb.requests.length, n, 'nothing sent without a booking ID');
   assert.strictEqual(tue.get(7, 'BSB Status'), 'UPDATE IN BSB BY HAND');
   assert.strictEqual(tue.get(2, 'BSB Status'), 'REMOVE IN BSB BY HAND');
-  // scheduler fixes BSB, selects rows 2-7 and clears the flags
-  env.select('Tues 12-8', 2, 6);
-  env.g.markFixedByHand();
-  assert(/Cleared 2 row/.test(lastAlert(env)));
+  // scheduler fixes BSB, then types FIXED in BSB Status on both rows
+  tue.setBy(7, 'BSB Status', 'fixed');
+  tue.setBy(2, 'BSB Status', 'FIXED - removed by Dana');
+  env.check();
+  assert.strictEqual(tue.get(7, 'BSB Response'), 'Marked as fixed in BSB by hand.');
   assert.strictEqual(tue.get(7, 'BSB Status'), 'POSTED');
   assert(tue.get(7, 'BSB Fingerprint').startsWith(env.g.nameKey_(wb(T8, ROW.t8_0830, 2)) + '|2026-12-08|10:30'));
   assert.strictEqual(tue.get(2, 'BSB Status'), 'CANCELLED');
@@ -637,7 +655,7 @@ test('the API key never reaches a cell, an alert or a log', function () {
   env.post();
   env.g.listCalendars();
   const all = [];
-  env.ss.sheets.forEach(function (sh) { sh.rows.forEach(function (r) { (r || []).forEach(function (c) { if (c) all.push(String(c.v), String(c.d)); }); }); });
+  env.ss.sheets.concat(env.hub.sheets).forEach(function (sh) { sh.rows.forEach(function (r) { (r || []).forEach(function (c) { if (c) all.push(String(c.v), String(c.d)); }); }); });
   const leaks = all.concat(env.alerts, env.logs).filter(function (s) { return s.indexOf(env.bsb.key) !== -1; });
   assert.deepStrictEqual(leaks, []);
 });
@@ -645,36 +663,38 @@ test('the API key never reaches a cell, an alert or a log', function () {
 test('list calendars writes name, ID and description columns', function () {
   const env = load();
   env.g.listCalendars();
-  const sh = env.ss.sheet('BSB Calendars');
-  assert.deepStrictEqual(sh.getRange(1, 1, 3, 3).getValues(), [
-    ['Calendar name', 'Calendar ID', 'Description'],
-    ['Hail Estimates', 'cal_hail1', 'Estimator 1'],
-    ['Body Drop-offs', 'cal_body2', ''],
+  const sh = env.hub.sheet('BSB Calendars');
+  assert.deepStrictEqual(sh.getRange(1, 1, 3, 4).getValues(), [
+    ['Shop', 'Calendar name', 'Calendar ID', 'Description'],
+    ['Yukon', 'Hail Estimates', 'cal_hail1', 'Estimator 1'],
+    ['Yukon', 'Body Drop-offs', 'cal_body2', ''],
   ]);
-  assert(/Found 2 calendar/.test(lastAlert(env)));
+  assert(/Found 2 calendar\(s\) for Yukon/.test(lastAlert(env)));
   // bad key: shows the HTTP code and body, no key
-  env.props.BSB_API_KEY = 'wrong';
+  env.setKey('wrong');
   env.g.listCalendars();
-  assert.strictEqual(sh.val(2, 1), 401);
-  assert(/Unauthorized/.test(sh.val(2, 2)));
-  assert(/\/open-api\/v1\/calendars$/.test(sh.val(2, 3)), 'shows the address used');
-  assert(/region/.test(sh.val(3, 2)), '401 hint about environment and region');
-  assert(!/wrong/.test(JSON.stringify([sh.val(1, 3), sh.val(2, 3), sh.val(3, 2)])), 'no key on the sheet');
+  assert.strictEqual(sh.val(2, 2), 401);
+  assert(/Unauthorized/.test(sh.val(2, 3)));
+  assert(/\/open-api\/v1\/calendars$/.test(sh.val(2, 4)), 'shows the address used');
+  assert(/STAGING/.test(sh.val(1, 4)), 'and which environment');
+  assert(/region/.test(sh.val(3, 3)), '401 hint about environment and region');
+  assert(!/wrong/.test(JSON.stringify(sh.rows)), 'no key on the sheet');
   assert(/BSB answered 401/.test(lastAlert(env)));
 });
 
-test('set API key and calendar ID go to Script Properties only', function () {
+test('set API key: per shop, Script Properties only; send refuses a shop without one', function () {
   const env = load({ setup: false });
-  env.promptAnswers.push('  new-key-123  ', 'cal_hail1');
+  env.addShop('Yukon', env.ss, { key: null });
+  env.promptAnswers.push('  new-key-123  ');
   env.g.setApiKey();
-  env.g.setCalendarId();
-  assert.strictEqual(env.props.BSB_API_KEY, 'new-key-123');
-  assert.strictEqual(env.props.BSB_CALENDAR_ID, 'cal_hail1');
-  env.ss.sheets.forEach(function (sh) { sh.rows.forEach(function (r) { (r || []).forEach(function (c) { assert(!c || String(c.v).indexOf('new-key-123') === -1); }); }); });
-  // send refuses without them
+  assert.strictEqual(env.props['BSB_API_KEY:' + env.ss.getId()], 'new-key-123');
+  assert.strictEqual(env.hub.sheet('BSB Shops').get(2, 'API key'), 'set');
+  env.ss.sheets.concat(env.hub.sheets).forEach(function (sh) { sh.rows.forEach(function (r) { (r || []).forEach(function (c) { assert(!c || String(c.v).indexOf('new-key-123') === -1); }); }); });
+  // send refuses without a key
   const env2 = load({ setup: false });
+  env2.addShop('Yukon', env2.ss, { key: null });
   env2.post();
-  assert(/Set the API key and calendar ID first/.test(lastAlert(env2)));
+  assert(/Nothing sent[\s\S]*Yukon \(no API key\)/.test(lastAlert(env2)), lastAlert(env2));
   assert.strictEqual(env2.bsb.requests.length, 0);
 });
 
@@ -682,7 +702,7 @@ test('another run in progress: nothing happens', function () {
   const env = load({ placeholder: true });
   env.lockBusy = true;
   env.post();
-  assert(/Someone else is running/.test(lastAlert(env)));
+  assert(/already running/.test(lastAlert(env)));
   assert.strictEqual(env.bsb.requests.length, 0);
 });
 
@@ -975,7 +995,11 @@ test('automatic sync: other changes still go out while cancellations are held', 
 test('automatic sync without setup, or while someone is sending, does nothing', function () {
   const env = load({ setup: false });
   auto(env);
-  assert(/skipped.*API key/.test(env.ss.sheet('BSB Sync Log').val(1, 1)));
+  assert(/no shop is On/.test(env.hub.sheet('BSB Hub Log').val(1, 1)));
+  env.addShop('Yukon', env.ss, { key: null });
+  auto(env);
+  assert(/No API key/.test(env.hub.sheet('BSB Shops').get(2, 'Needs attention')));
+  assert(/NEEDS ATTENTION: Yukon: No API key/.test(env.hub.sheet('BSB Hub Log').val(2, 1)));
   assert.strictEqual(env.bsb.requests.length, 0);
   const env2 = load({ placeholder: true });
   env2.lockBusy = true;
@@ -1008,8 +1032,10 @@ test('turn automatic sync on and off', function () {
   env.ctx.turnOnAutoSync();
   assert.strictEqual(env.triggers.length, 0, 'cancelled at the dialog');
   const env2 = load({ setup: false });
+  env2.addShop('Yukon', env2.ss, { key: null });
   env2.ctx.turnOnAutoSync();
   assert.strictEqual(env2.triggers.length, 0);
+  assert(/No shop is ready/.test(lastAlert(env2)));
 });
 
 test('check mode creates no registry or log tab', function () {
@@ -1111,14 +1137,18 @@ test('load calendar slots: dialog opens, pasted pattern saved as weekday + local
   assert.strictEqual(env.dialogs.length, 1);
   assert(/saveCalendarSlots/.test(env.dialogs[0].html), 'dialog calls the public save function');
   const msg = env.g.saveCalendarSlots(JSON.stringify(patternResponse('cal_hail1'), null, 2));
-  assert.strictEqual(msg, 'Saved 133 slots.');
-  const sh = env.ss.sheet('BSB Slots');
+  assert.strictEqual(msg, 'Saved 133 slots for calendar cal_hail1 (Yukon).');
+  const sh = env.hub.sheet('BSB Slots');
   assert.deepStrictEqual(sh.header().slice(0, 5), ['Day', 'Start', 'End', 'Slot ID', 'Calendar ID']);
   assert.deepStrictEqual([sh.val(2, 1), sh.val(2, 2), sh.val(2, 3), sh.val(2, 4), sh.val(2, 5)],
     ['SUNDAY', '08:00', '08:30', 'slot_SUNDAY_0800', 'cal_hail1']);
-  // pattern for another calendar: saved, with a note
+  // another calendar's slots are added alongside; no shop uses it yet
   const other = env.g.saveCalendarSlots(JSON.stringify(patternResponse('cal_body2')));
-  assert(/cal_body2/.test(other) && /cal_hail1/.test(other), other);
+  assert(/133 slots for calendar cal_body2\. No shop/.test(other), other);
+  assert.strictEqual(sh.getLastRow(), 1 + 266);
+  // reloading a calendar replaces only its own slots
+  env.g.saveCalendarSlots(JSON.stringify(patternResponse('cal_hail1', ['MONDAY|08:00'])));
+  assert.strictEqual(sh.getLastRow(), 1 + 265);
   assert.throws(function () { env.g.saveCalendarSlots('{"data":{}}'); }, /not a calendarPatterns response/);
   assert.throws(function () { env.g.saveCalendarSlots('not json'); }, /not a calendarPatterns response/);
 });
@@ -1180,6 +1210,141 @@ test('slots loaded for a different calendar are not used', function () {
   assert.strictEqual(p.body.bookingInfo.calendarPatternItemId, undefined);
   assert.strictEqual(p.body.bookingInfo.dateType, undefined);
   assert.strictEqual(env.bsb.live().length, 20);
+});
+
+
+// ---- Several shops ----------------------------------------------------------------
+
+test('two shops: each workbook goes to its own calendar with its own key', function () {
+  const env = load({ placeholder: true });
+  const m = env.addSecondShop({ env: 'PROD' });
+  const alerts = env.post();
+  const confirm = alerts.find(function (a) { return /^Send/.test(a); });
+  assert(/^Send 40 change\(s\) to BSB\?/.test(confirm), confirm);
+  assert(/== Yukon \(STAGING\) ==\n20 new booking/.test(confirm) && /== Mustang \(PROD\) ==\n20 new booking/.test(confirm), confirm);
+  const posts = env.reqs('POST', /^\/bookings$/);
+  const y = posts.filter(function (q) { return q.body.bookingInfo.calendarId === 'cal_hail1'; });
+  const mu = posts.filter(function (q) { return q.body.bookingInfo.calendarId === 'cal_m1'; });
+  assert.strictEqual(y.length, 20); assert.strictEqual(mu.length, 20);
+  assert(y.every(function (q) { return q.headers['X-Booster-API-Key'] === env.bsb.key && /\/\/stg\./.test(q.root); }));
+  assert(mu.every(function (q) { return q.headers['X-Booster-API-Key'] === 'key-two' && /\/\/us-east-1\./.test(q.root); }));
+  assert.strictEqual(m.sheet(T8).get(2, 'BSB Status'), 'POSTED');
+  assert(m.getSheetByName('BSB Registry') && env.ss.getSheetByName('BSB Registry'), 'each workbook keeps its own registry');
+  const shops = env.hub.sheet('BSB Shops');
+  assert(/New bookings: 20/.test(shops.get(3, 'Last result')));
+  assert.strictEqual(shops.get(3, 'API key'), 'set');
+  assert(/== Yukon ==[\s\S]*== Mustang ==/.test(lastAlert(env)));
+  assert(env.hub.sheet('BSB Hub Log').getLastRow() >= 3 + 40, 'hub log lists both shops');
+  // a change in one shop only touches that shop
+  m.sheet(T8).set(ROW.t8_0800, 2, '');
+  const n = env.bsb.requests.length;
+  env.post();
+  assert.deepStrictEqual(env.bsb.requests.slice(n).map(function (q) { return q.headers['X-Booster-API-Key']; }), ['key-two']);
+});
+
+test('a shop that is Off is skipped; Send one shop picks by name', function () {
+  const env = load({ placeholder: true });
+  env.addSecondShop({ on: false });
+  env.post();
+  assert.strictEqual(env.reqs('POST', /^\/bookings$/).filter(function (q) { return q.body.bookingInfo.calendarId === 'cal_m1'; }).length, 0);
+  env.alerts.length = 0;
+  env.promptAnswers.push('mustang');
+  env.g.postOneShop();
+  assert.strictEqual(env.reqs('POST', /^\/bookings$/).filter(function (q) { return q.body.bookingInfo.calendarId === 'cal_m1'; }).length, 20);
+  env.promptAnswers.push('Nowhere');
+  env.g.postOneShop();
+  assert(/No shop named "Nowhere"/.test(lastAlert(env)));
+});
+
+test('one shop failing does not stop the others; problems are emailed once', function () {
+  const env = load({ placeholder: true });
+  env.addSecondShop();
+  env.props.BSB_ALERT_EMAIL = 'ops@example.com';
+  delete env.books.shopMustang00000000000000;          // hub lost access to Mustang
+  auto(env);
+  assert.strictEqual(env.ss.sheet(T8).get(2, 'BSB Status'), 'POSTED', 'Yukon still synced');
+  const shops = env.hub.sheet('BSB Shops');
+  assert(/Cannot open the workbook/.test(shops.get(3, 'Needs attention')));
+  assert.strictEqual(shops.get(2, 'Needs attention'), '');
+  assert.strictEqual(env.mails.length, 1);
+  assert(/1 shop\(s\) need attention/.test(env.mails[0].subject) && /Mustang:\nCannot open/.test(env.mails[0].body));
+  auto(env);
+  assert.strictEqual(env.mails.length, 1, 'same problem is not emailed again');
+  env.books.shopMustang00000000000000 = env.addBook(JSON.parse(JSON.stringify(WORKBOOK)), 'shopMustang00000000000000');
+  auto(env);
+  assert.strictEqual(shops.get(3, 'Needs attention'), '');
+  delete env.books.shopMustang00000000000000;
+  auto(env);
+  assert.strictEqual(env.mails.length, 2, 'it came back after clearing: emailed again');
+});
+
+test('wrong key in one shop: errors flagged and emailed, other shop fine', function () {
+  const env = load({ placeholder: true });
+  env.addSecondShop({ key: 'stale-key' });
+  env.props.BSB_ALERT_EMAIL = 'ops@example.com';
+  auto(env);
+  const shops = env.hub.sheet('BSB Shops');
+  assert(/20 error\(s\) from BSB/.test(shops.get(3, 'Needs attention')));
+  assert.strictEqual(shops.get(2, 'Needs attention'), '');
+  assert.strictEqual(env.mails.length, 1);
+  assert(env.mails[0].body.indexOf('stale-key') === -1);
+  assert(JSON.stringify(env.hub.sheets.map(function (s) { return s.rows; })).indexOf('stale-key') === -1);
+});
+
+test('automatic sync over many shops stops in time and starts with the rest next run', function () {
+  const env = load({ placeholder: true });
+  env.addSecondShop();
+  env.bsb.latencyMs = 4 * 60 * 1000;                  // first shop uses up the time budget
+  auto(env);
+  assert.strictEqual(env.reqs('POST', /^\/bookings$/).filter(function (q) { return q.body.bookingInfo.calendarId === 'cal_m1'; }).length, 0);
+  assert(/1 of 2 shop\(s\) synced/.test(env.hub.sheet('BSB Hub Log').val(1, 1)));
+  auto(env);
+  assert(env.reqs('POST', /^\/bookings$/).some(function (q) { return q.body.bookingInfo.calendarId === 'cal_m1'; }), 'Mustang went first');
+});
+
+test('changes made between the check and OK are not sent unseen', function () {
+  const env = load({ placeholder: true });
+  env.post();
+  const tue = env.ss.sheet(T8);
+  tue.set(8, 2, 'Pat Example');
+  const orig = env.ctx.run_;
+  env.ctx.run_ = function (mode, shop, opts) {
+    const r = orig(mode, shop, opts);
+    if (mode === 'check') { tue.set(9, 2, 'Lee Other'); }   // someone types while the dialog is open
+    return r;
+  };
+  const n = env.bsb.requests.length;
+  env.post();
+  assert.strictEqual(env.bsb.requests.length, n);
+  assert(/sheet changed after the check/.test(lastAlert(env)), lastAlert(env));
+  env.ctx.run_ = orig;
+  env.post();
+  assert.strictEqual(tue.get(8, 'BSB Status'), 'POSTED');
+  assert.strictEqual(tue.get(9, 'BSB Status'), 'POSTED');
+});
+
+test('set up hub and prepare shop workbooks', function () {
+  const env = load({ setup: false });
+  env.g.setUpHub();
+  assert.deepStrictEqual(env.hub.sheet('BSB Shops').header(), ['Shop', 'Workbook', 'BSB environment', 'Calendar ID', 'On',
+    'API key', 'Last run', 'Last result', 'Needs attention']);
+  env.addShop('Yukon', env.ss);
+  const sh = env.hub.sheet('BSB Shops');
+  sh.set(3, 1, 'Broken'); sh.set(3, 2, 'not a link'); sh.set(3, 3, 'PROD'); sh.set(3, 5, 'Yes');
+  env.g.prepareShopWorkbooks();
+  assert(/Yukon: Prepared 13 day tab\(s\)\. Time zone America\/Chicago/.test(lastAlert(env)), lastAlert(env));
+  assert(/Broken: The Workbook column needs the link/.test(lastAlert(env)));
+  assert.deepStrictEqual(env.ss.sheet(T8).header().slice(-8), ADDED);
+});
+
+test('alert email can be set and cleared', function () {
+  const env = load();
+  env.promptAnswers.push('ops@example.com');
+  env.g.setAlertEmail();
+  assert.strictEqual(env.props.BSB_ALERT_EMAIL, 'ops@example.com');
+  env.promptAnswers.push('');
+  env.g.setAlertEmail();
+  assert.strictEqual(env.props.BSB_ALERT_EMAIL, undefined);
 });
 
 // ---- Run ------------------------------------------------------------------------

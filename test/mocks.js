@@ -90,7 +90,8 @@ class Range {
 }
 
 class Spreadsheet {
-  constructor(sheets, tz) {
+  constructor(sheets, tz, id) {
+    this.id = id || 'book_' + crypto.randomBytes(12).toString('hex');
     this.stats = { reads: 0, writes: 0 };
     const stats = this.stats;
     this.sheets = sheets.map(function (s) { return new Sheet(s.name, s.cells, stats); });
@@ -101,6 +102,8 @@ class Spreadsheet {
   getSheetByName(n) { return this.sheets.find(function (s) { return s.name === n; }) || null; }
   insertSheet(n) { const s = new Sheet(n, [], this.stats); this.sheets.push(s); return s; }
   getSpreadsheetTimeZone() { return this.tz; }
+  getId() { return this.id; }
+  getUrl() { return 'https://docs.google.com/spreadsheets/d/' + this.id + '/edit'; }
   sheet(n) { const s = this.getSheetByName(n); if (!s) throw new Error('no sheet ' + n); return s; }
 }
 
@@ -189,7 +192,8 @@ function makeBsb(env) {
     failNext: [],       // [{match: fn(req) -> bool, code, body}]
     seq: 0,
     latencyMs: 300,
-    managed: {},        // calendarId -> [slot IDs]: a calendar with a slot pattern     // added to the fake clock per batch
+    managed: {},        // calendarId -> [slot IDs]: a calendar with a slot pattern
+    otherKeys: [],      // more accepted keys (other shops)     // added to the fake clock per batch
   };
   function respond(code, obj) {
     const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
@@ -212,8 +216,8 @@ function makeBsb(env) {
   bsb.handle = function (url, params) {
     params = params || {};
     const method = String(params.method || 'get').toUpperCase();
-    const root = env.apiRoot;
-    if (url.indexOf(root) !== 0) throw new Error('mock: unexpected host ' + url);
+    const root = [env.apiRoot].concat(env.otherRoots).filter(function (r) { return url.indexOf(r) === 0; })[0];
+    if (!root) throw new Error('mock: unexpected host ' + url);
     let path = url.slice(root.length);
     const v01 = path === '/v0.1/repair';
     if (!v01) {
@@ -221,13 +225,13 @@ function makeBsb(env) {
       path = path.slice(3);
     }
     const body = params.payload ? JSON.parse(params.payload) : null;
-    const req = { method: method, path: path, body: body, headers: params.headers || {} };
+    const req = { method: method, path: path, body: body, headers: params.headers || {}, root: root };
     bsb.requests.push(req);
     for (let k = 0; k < bsb.failNext.length; k++) {
       const f = bsb.failNext[k];
       if (f.match(req)) { bsb.failNext.splice(k, 1); if (f.throws) throw new Error(f.throws); return respond(f.code, f.body); }
     }
-    if ((params.headers || {})['X-Booster-API-Key'] !== bsb.key) return respond(401, { message: 'Unauthorized' });
+    if ([bsb.key].concat(bsb.otherKeys).indexOf((params.headers || {})['X-Booster-API-Key']) === -1) return respond(401, { message: 'Unauthorized' });
     if (body && params.contentType !== 'application/json') return v400([{ path: '', message: 'content type' }]);
 
     if (v01) {
@@ -310,22 +314,34 @@ function makeEnv(sheets, opts) {
   const env = {
     alerts: [], promptAnswers: [], confirm: true, logs: [], dialogs: [],
     apiRoot: 'https://stg.us-east-1.api.bodyshopbooster.com/open-api',
+    otherRoots: ['https://us-east-1.api.bodyshopbooster.com/open-api'],
     noUi: false,         // true inside a time-driven trigger
     triggers: [],
     clockMs: 0,
     lockBusy: false,
     fetchCalls: 0, fetchAllCalls: 0,
   };
-  env.ss = new Spreadsheet(sheets, opts.tz || 'America/Chicago');
+  // env.ss: the shop workbook under test. env.hub: the spreadsheet holding the
+  // script (getActive). env.books: every workbook openById can reach.
+  env.ss = new Spreadsheet(sheets, opts.tz || 'America/Chicago', 'shopYukon0000000000000000');
+  env.hub = new Spreadsheet([], opts.tz || 'America/Chicago', 'hub000000000000000000000000');
+  env.books = {};
+  env.books[env.ss.id] = env.ss;
+  env.books[env.hub.id] = env.hub;
+  env.addBook = function (sheets, id, tz) { const b = new Spreadsheet(sheets, tz || 'America/Chicago', id); env.books[id] = b; return b; };
+  env.mails = [];
   env.ui = makeUi(env);
   env.bsb = makeBsb(env);
   const props = {};
   env.props = props;
   env.globals = {
     SpreadsheetApp: {
-      getActive: function () { return env.ss; },
-      getActiveSpreadsheet: function () { return env.ss; },
-      getActiveSheet: function () { return env.ss.active ? env.ss.active.sheet : env.ss.sheets[0]; },
+      getActive: function () { return env.hub; },
+      getActiveSpreadsheet: function () { return env.hub; },
+      openById: function (id) {
+        if (!env.books[id]) throw new Error('You do not have permission to access the requested document.');
+        return env.books[id];
+      },
       getUi: function () {
         if (env.noUi) throw new Error('Cannot call SpreadsheetApp.getUi() from this context.');
         return env.ui;
@@ -343,6 +359,7 @@ function makeEnv(sheets, opts) {
         return {
           getProperty: function (k) { return Object.prototype.hasOwnProperty.call(props, k) ? props[k] : null; },
           setProperty: function (k, v) { props[k] = String(v); },
+          deleteProperty: function (k) { delete props[k]; },
         };
       },
     },
@@ -355,9 +372,12 @@ function makeEnv(sheets, opts) {
       },
     },
     LockService: {
-      getDocumentLock: function () {
+      getScriptLock: function () {
         return { tryLock: function () { return !env.lockBusy; }, releaseLock: function () {} };
       },
+    },
+    MailApp: {
+      sendEmail: function (to, subject, body) { env.mails.push({ to: to, subject: subject, body: body }); },
     },
     Utilities: makeUtilities(),
     ScriptApp: {
@@ -382,12 +402,6 @@ function makeEnv(sheets, opts) {
       warn: function () { env.logs.push(Array.prototype.join.call(arguments, ' ')); },
       error: function () { env.logs.push(Array.prototype.join.call(arguments, ' ')); },
     },
-  };
-  // Sheet's getActiveRange lives on the sheet object in Apps Script.
-  env.select = function (sheetName, row, numRows) {
-    const sheet = env.ss.sheet(sheetName);
-    env.ss.active = { sheet: sheet };
-    sheet.getActiveRange = function () { return new Range(sheet, row - 1, 0, numRows || 1, 1); };
   };
   return env;
 }

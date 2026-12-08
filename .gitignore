@@ -4,3 +4,7 @@
 *.csv
 *.ods
 node_modules/
+
+# Per-person clasp settings (copy .clasp.json.example)
+.clasp.json
+.clasprc.json

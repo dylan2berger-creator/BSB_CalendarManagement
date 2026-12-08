@@ -1,31 +1,21 @@
 # Hail schedule → BodyShop Booster
 
-This sheet can send its hail-estimate appointments to your shop's BodyShop Booster (BSB) calendar, so BSB books other work around them. Everything runs from the **BSB** menu at the top of the sheet. The day tabs ("Tues 12-8", "Wed 12-9", …) are what gets sent. The first tab is only used to look up phone numbers.
+Each shop's hail schedule workbook keeps that shop's BodyShop Booster (BSB) calendar up to date, so BSB doesn't offer customers a slot that is already booked. One central **hub** spreadsheet does the work for every shop. The shop workbooks need no script.
 
-## One-time setup (about 10 minutes, per shop workbook)
+- **Schedulers**: read [For shop schedulers](#for-shop-schedulers).
+- **Whoever runs the hub**: read [Running the hub](#running-the-hub).
 
-1. **Extensions → Apps Script**. Delete what's there, paste in `bsb_hail_schedule.gs`, click Save, then close that tab and reload the sheet. A **BSB** menu appears. The first time you use it, Google asks you to allow the script. Click through and allow it.
-2. **File → Settings**: make sure the time zone is your shop's (Oklahoma: Central Time; Arizona: "Phoenix", not Mountain Time). A wrong time zone puts every booking at the wrong hour in BSB.
-3. **BSB → Prepare day tabs**. This adds columns to the right of each day tab: Phone, Email, BSB Status, BSB Repair ID, BSB Booking ID, BSB Response, BSB Posted At, plus one hidden column. Don't rename them. You can move them.
-4. **BSB → Set API key**. Paste the key your BSB admin created under *Admin → Integrations → Open API* (type "Inbound matching"). It's stored out of sight, not in any cell.
-   The script talks to BSB's test system until whoever maintains it sets `ENV` at the top of the script: `PROD` for a US BSB account, `PROD_CA` for a Canadian one. The key only works with the matching setting; a mismatch shows up as 401 in the next step.
-5. **BSB → List calendars**. A "BSB Calendars" tab appears with each calendar's name and ID. Copy the ID of the calendar for hail estimates.
-6. **BSB → Set calendar ID**. Paste that ID.
-7. **Only if the BSB calendar has time slots set up** (Configure Pattern Template in BSB; bookings fail with "calendarPatternItemId is required for a managed calendar" otherwise): in BSB, open the calendar with the browser's developer tools on the **Network** tab (F12), click the request named **calendarPatterns**, and copy its **Response** (not the Headers). Then **BSB → Load calendar slots**, paste it, and click **Save slots**. A "BSB Slots" tab lists each weekday and time. Do this again whenever the calendar's slots are changed in BSB.
-8. Optional, recommended when several people edit the sheet: **BSB → Turn on automatic sync**. See below.
+---
 
-## Daily use
+## For shop schedulers
 
-1. Schedule as usual on the day tabs: a name in the **Name** column at the time slot.
-2. BSB needs a **phone or email** for every customer. Type it in the **Phone** or **Email** column. The script also picks up a phone typed in the Name or NOTES cell, or written after the customer's name on the first tab ("Lee Ortiz #405-555-0142").
-3. **BSB → Check rows (sends nothing)**. Each row gets a status, and a box shows the counts. Fix anything that says NEEDS PHONE OR EMAIL or BAD TIME.
-4. **BSB → Send to BSB**. A box shows how many bookings will be added, moved and cancelled. Click **OK** to send or **Cancel** to stop. Nothing is sent until you click OK.
+Schedule as usual on the day tabs ("Tues 12-8", "Wed 12-9", …): a name in the **Name** column at the time slot. Every few minutes BSB is brought in line with the sheet. You don't click anything.
 
-Run it as often as you like. Rows already in BSB are not sent again.
+**Add the customer's phone** in the **Phone** column. BSB needs a phone or email for every booking. A phone typed in the Name or NOTES cell, or written after the name on the first tab ("Lee Ortiz #405-555-0142"), is picked up too.
 
-## Changes and cancellations
+BSB treats people with the same phone or email as one customer. Two appointments with the same phone show under one name in BSB (whichever was entered last).
 
-Anyone can edit the day tabs as usual. On the next send, BSB is brought in line with the sheet:
+### Changes and cancellations
 
 | You do this on the sheet | BSB gets |
 |---|---|
@@ -39,36 +29,73 @@ Anyone can edit the day tabs as usual. On the next send, BSB is brought in line 
 
 To reschedule, either move the row, or write "rescheduled" in the old row's NOTES and enter the customer on the new day. Both leave one booking in BSB.
 
-**Don't** copy a row or duplicate a day tab that has already been sent without clearing its BSB columns. The script refuses to send rows that share a BSB Repair ID until the copy is cleared. A day tab must keep a date in its name ("12-14 Mon"); if a tab is renamed without one, its bookings stop updating and a warning says so.
+**Don't** copy a row or duplicate a day tab that has already been sent without clearing its BSB columns. The script refuses to send rows that share a BSB Repair ID until the copy is cleared. A day tab must keep a date in its name ("12-14 Mon"); if a tab is renamed without one, its bookings stop updating.
 
-## Automatic sync
+If more than 5 bookings would be cancelled at once (for example a day tab was deleted by mistake), nothing is cancelled until whoever runs the hub confirms it.
 
-**BSB → Turn on automatic sync** runs Send to BSB every 10 minutes without asking, so new appointments and changes made by anyone reach BSB on their own. Turn it on from the account that should own it; it keeps running when the sheet is closed. **BSB → Turn off automatic sync** stops it.
-
-One safety catch: if more than 5 bookings would be cancelled in one run (for example someone deleted a whole tab by mistake), none of them are cancelled. The log tab shows **NEEDS ATTENTION**. Check the day tabs, undo the mistake if it was one, then click **BSB → Send to BSB** to confirm.
-
-Every run, automatic or by hand, is written to the **BSB Sync Log** tab: the top line says when it last ran and what it did, the second line anything that needs a person, then one row per booking added, moved, updated or cancelled, newest first.
-
-## What each status means
+### What the BSB Status column means
 
 | Status | Meaning | What to do |
 |---|---|---|
-| READY | Will be sent next time. | Nothing. |
-| READY (placeholder email) | No phone or email. A made-up email will be used (only if your admin turned this on). | Add a real phone if you have one. |
-| NEEDS PHONE OR EMAIL | Can't be sent without one. | Add a phone or email. |
+| READY | Will be sent on the next sync. | Nothing. |
+| NEEDS PHONE OR EMAIL | Can't be sent without one. | Add the phone. |
 | POSTED | It's on the BSB calendar. | Nothing. |
-| CHANGED | Name, time, day, details, phone or email changed since it was sent. | Click Send to BSB (or wait for the automatic sync). |
-| TO CANCEL | Name was deleted, or NOTES says cancelled / rescheduled / no show. | Click Send to BSB (or wait for the automatic sync). |
-| NOT SENT (cancel/reschedule note) | New row whose NOTES already says cancelled, rescheduled or no show. | Nothing. Remove the word if it should be booked. |
+| CHANGED | Changed since it was sent; goes out on the next sync. | Nothing. |
+| TO CANCEL | Name was deleted, or NOTES says cancelled / rescheduled / no show. | Nothing. |
+| NOT SENT (cancel/reschedule note) | New row whose NOTES already says cancelled, rescheduled or no show. | Remove the word if it should be booked. |
 | CANCELLED | Cancelled in BSB. You can book someone new in this slot. | Nothing. |
-| UPDATE IN BSB BY HAND | Changed, but BSB didn't give an ID the script can use to move it. | Move it in BSB yourself, select the row, then **BSB → Mark selected rows fixed by hand**. |
-| REMOVE IN BSB BY HAND | Deleted, but the script can't cancel it (same reason). | Cancel it in BSB yourself, then use **Mark selected rows fixed by hand**. |
+| NO BSB SLOT AT THIS TIME | BSB's calendar has no slot at that day and time. Not sent. | Move the appointment, or ask for the slot to be added in BSB. |
+| UPDATE IN BSB BY HAND | Changed, but BSB gave no ID the script can use to move it. | Move it in BSB yourself, then type **FIXED** in BSB Status. |
+| REMOVE IN BSB BY HAND | Deleted, but the script can't cancel it (same reason). | Cancel it in BSB yourself, then type **FIXED** in BSB Status. |
 | PAST | The time slot has passed. Not sent. | Nothing. |
-| NO BSB SLOT AT THIS TIME | The BSB calendar has no slot at that weekday and time. Not sent. | Add the slot to the calendar in BSB and load the slots again, or move the appointment. |
 | BAD TIME | The time in column A can't be read. | Fix it (e.g. "9:30 AM"). |
-| ERROR 400 / 401 / 500 | BSB refused it. The reason is in BSB Response. | 401: the API key is wrong. Otherwise send the BSB Response text to whoever supports this sheet. The row is retried next time you send. |
+| ERROR 400 / 401 / 500 | BSB refused it. The reason is in BSB Response. | Tell whoever runs the hub. It's retried on the next sync. |
 
-If a send stops with "Not sent (ran out of time)", click **Send to BSB** again to finish. Nothing gets sent twice.
+The **BSB Sync Log** tab lists every booking added, moved, updated or cancelled, newest first.
 
 ---
-For whoever maintains the script: the code is `bsb_hail_schedule.gs`, tests and how to run them are in `test/README.md`, and the BSB API spec the script was built against is in `docs/`. The hidden **BSB Registry** tab lists every booking the script has made; it is how deleted rows and tabs are found. Don't edit or delete it.
+
+## Running the hub
+
+### One-time setup
+
+1. **Use a shared Google Workspace account** that won't leave (not a person's own account). It owns the hub and the automatic sync, and must have **edit** access to every shop workbook.
+2. **Create the hub**: a new Google Sheet, e.g. "BSB Hail Hub". Put the script in it, either:
+   - by hand: **Extensions → Apps Script**, replace `Code.gs` with `bsb_hail_schedule.gs` from this repo, save, reload the sheet; or
+   - with [clasp](https://github.com/google/clasp) from this repo: copy `.clasp.json.example` to `.clasp.json`, put in the hub's script ID (Apps Script → Project Settings), then run `clasp push`. Only the script and `appsscript.json` are pushed.
+3. Reload the hub. A **BSB** menu appears. Run **BSB → Set up hub** and allow the permissions Google asks for.
+4. **Fill in the BSB Shops tab**, one row per shop:
+
+   | Column | What to put |
+   |---|---|
+   | Shop | A short name, e.g. "Yukon Ranchwood" |
+   | Workbook | Link to the shop's hail schedule workbook |
+   | BSB environment | `PROD` (US), `PROD_CA` (Canada), or `STAGING` / `STAGING_CA` for BSB's test system |
+   | Calendar ID | Filled in at step 6 |
+   | On | `Yes` to sync this shop, `No` to leave it alone |
+
+   The script fills in API key (set/MISSING), Last run, Last result and Needs attention.
+5. **BSB → Set API key for a shop**, once per shop. Each key comes from that shop's own BSB location (*Admin → Integrations → Open API*, type "Inbound matching"). Keys are stored in the script's settings, never in a cell, so shop staff can't see them.
+6. **BSB → List calendars for a shop**. The BSB Calendars tab shows the shop's calendars. Copy the right ID into the shop's Calendar ID column. A 401 here means the key doesn't match the BSB environment column.
+7. **Calendars with time slots** ("managed" calendars; bookings fail with "calendarPatternItemId is required"): in BSB, open the calendar with the browser's developer tools on the **Network** tab (F12), click the **calendarPatterns** request, and copy its **Response** (not the Headers). Then **BSB → Load calendar slots**, paste, **Save slots**. Repeat for each such calendar, and again whenever its slots are changed in BSB (BSB gives the slots new IDs).
+8. **BSB → Prepare shop workbooks**. Adds the Phone, Email and BSB columns to every day tab and shows each workbook's time zone. Each workbook's time zone (**File → Settings**) must be the shop's own (Arizona: "Phoenix").
+9. **BSB → Check all shops (sends nothing)**, then **BSB → Send to BSB (all shops)**. The box shows what each shop will send; nothing goes until you click OK.
+10. **BSB → Set alert email**, then **BSB → Turn on automatic sync** (every 10 minutes, all shops that are On).
+
+If a shop workbook still has the old single-shop script in it (Extensions → Apps Script), delete that script and turn off its automatic sync, or the shop gets synced twice.
+
+### Day to day
+
+- The **BSB Shops** tab shows each shop's last run and anything that **needs attention**. The **BSB Hub Log** tab lists every action across shops, and its top lines say what the last automatic run did.
+- You get **one email** when a shop develops a problem (errors from BSB, a workbook the hub can't open, cancellations held, rows with no BSB slot, bookings to fix by hand). The same problem isn't emailed again until it clears and comes back.
+- **Held cancellations**: check the shop's day tabs, undo the mistake if it was one, then **BSB → Send to BSB** (or **Send to BSB (one shop)**) to confirm.
+- **Adding a shop**: add a row, set its key, calendar ID and slots, run **Prepare shop workbooks**, check, send.
+- **Updating the script**: `clasp push` (or paste again). The shop settings and keys are kept.
+
+### Limits
+
+A run handles shops one after another and stops starting new ones after about 3½ minutes (Apps Script stops any run at 6). Shops not reached go first on the next run. Ten shops fit comfortably. Google caps a Workspace account at 6 hours of automatic runs a day; ten shops every 10 minutes use a fraction of that.
+
+---
+
+For whoever maintains the script: the code is `bsb_hail_schedule.gs`, tests and how to run them are in `test/README.md`, and the BSB API spec the script was built against is in `docs/`. Each shop workbook has a hidden **BSB Registry** tab listing every booking the script made there; it is how deleted rows and tabs are found. Don't edit or delete it.

@@ -1,0 +1,4 @@
+# Only the script and its manifest go to Apps Script (not the tests or docs).
+**/**
+!bsb_hail_schedule.gs
+!appsscript.json

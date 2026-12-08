@@ -1,12 +1,16 @@
 /**
- * BodyShop Booster: post hail-estimate bookings from the Hi-Tech Hail Schedule
- * workbook (one tab per calendar day) to a BSB calendar, and keep them in step
- * when the sheet changes.
+ * BodyShop Booster hail-schedule hub: keeps one BSB calendar per shop in step
+ * with that shop's Hi-Tech Hail Schedule workbook (one tab per calendar day).
  *
- * Reads every day tab (tab name contains a date like "Tues 12-8"). Each row
- * with a Name becomes one booking at that row's time slot.
+ * This script lives in ONE hub spreadsheet, not in the shop workbooks. The hub's
+ * "BSB Shops" tab lists the shops: workbook link, BSB environment, calendar ID,
+ * on/off. Each shop's API key is kept in Script Properties (never in a cell).
+ * The account that owns the hub must be able to edit every shop workbook.
  *
- * What counts as a change (anyone may edit the sheet):
+ * Each day tab (name contains a date like "Tues 12-8") in a shop workbook: every
+ * row with a Name becomes one booking at that row's time slot.
+ *
+ * What counts as a change (anyone may edit the shop workbooks):
  *   new name in a slot            -> new booking
  *   row moved / time or tab edited -> booking moved
  *   vehicle, insurance, notes      -> booking description updated
@@ -15,7 +19,7 @@
  *   name cleared, or NOTES/Name says cancel(led), resched(uled) or no show
  *                                  -> booking cancelled
  *   row or whole tab deleted       -> booking cancelled (found via the hidden
- *                                     "BSB Registry" tab)
+ *                                     "BSB Registry" tab in that workbook)
  *
  * BSB Open API (Swagger: /open-api/swagger.json, read 2026-12-08):
  *   GET  /v1/calendars               list the site's booking calendars
@@ -24,27 +28,21 @@
  *   PUT  /v1/bookings/{bookingId}    change start/end/description (needs updatedAt)
  *   POST /v1/bookings/{bookingId}    cancel a booking (body: cancelNote)
  *   POST /v0.1/repair                update the repair record's customer contact
- * Auth: header X-Booster-API-Key (BSB Admin > Integrations > Open API).
+ * Auth: header X-Booster-API-Key (BSB Admin > Integrations > Open API). A key
+ * belongs to one BSB location, so each shop has its own.
  *
- * SETUP (once per workbook; one workbook = one shop = one BSB site)
- * 1. Extensions > Apps Script, paste this file, save, reload the sheet.
- * 2. BSB > Prepare day tabs      adds Phone, Email and BSB columns.
- * 3. BSB > Set API key           stored in Script Properties, not in a cell.
- * 4. BSB > List calendars        then BSB > Set calendar ID.
- * 5. BSB > Check rows            marks each row and says what is missing.
- * 6. BSB > Send to BSB           posts new rows, moves changed ones, cancels
- *                                removed ones, after you confirm the counts.
- * 7. Optional: BSB > Turn on automatic sync   does step 6 every 10 minutes
- *                                without a dialog (large cancellations wait).
+ * SETUP: see README.md. In short: BSB > Set up hub, fill in the BSB Shops tab,
+ * BSB > Set API key for a shop, BSB > List calendars for a shop, (managed
+ * calendars) BSB > Load calendar slots, BSB > Prepare shop workbooks,
+ * BSB > Check all shops, BSB > Send to BSB (all shops), then optionally
+ * BSB > Turn on automatic sync and BSB > Set alert email.
  */
 
 // ---- Config ---------------------------------------------------------------
 
-// 'STAGING' or 'PROD' (US), 'STAGING_CA' or 'PROD_CA' (Canada). BSB keys only
-// work in the environment AND region of the BSB account that created them
-// (a Canadian account's key gets 401 from the US address, and the reverse).
-const ENV = 'STAGING';
-
+// The BSB environment column of the BSB Shops tab takes one of these names.
+// Keys only work in the environment AND region of the BSB account that made
+// them (a mismatch answers 401).
 const BASE_URLS = {
   STAGING: 'https://stg.us-east-1.api.bodyshopbooster.com/open-api/v1',
   PROD: 'https://us-east-1.api.bodyshopbooster.com/open-api/v1',
@@ -52,14 +50,22 @@ const BASE_URLS = {
   PROD_CA: 'https://ca-central-1.api.bodyshopbooster.com/open-api/v1',
 };
 
-const SLOT_MINUTES = 30;                  // length of each booking
+const SLOT_MINUTES = 30;                  // length of each booking (unless the calendar's slot says otherwise)
 const DESCRIPTION_PREFIX = 'Hail estimate';
-const CALENDARS_SHEET = 'BSB Calendars';
-const SLOTS_SHEET = 'BSB Slots'; // slot pattern of a managed calendar (BSB > Load calendar slots)
 const CANCEL_NOTE = 'Removed from the hail schedule sheet';
-const LOG_SHEET = 'BSB Sync Log';          // what each run did (visible)
-const LOG_KEEP = 1000;                     // log rows kept
+
+// Hub tabs
+const SHOPS_SHEET = 'BSB Shops';
+const CALENDARS_SHEET = 'BSB Calendars';
+const SLOTS_SHEET = 'BSB Slots';           // slot patterns of managed calendars, all shops
+const HUB_LOG_SHEET = 'BSB Hub Log';       // what each run did, all shops
+const SHOP_COLS = ['Shop', 'Workbook', 'BSB environment', 'Calendar ID', 'On',
+  'API key', 'Last run', 'Last result', 'Needs attention'];
+
+// Shop workbook tabs
+const LOG_SHEET = 'BSB Sync Log';          // what each run did in this shop (visible)
 const REGISTRY_SHEET = 'BSB Registry';     // every booking sent (hidden)
+const LOG_KEEP = 1000;                     // log rows kept
 
 // A row whose NOTES or Name contains one of these words is treated as
 // cancelled: its booking is cancelled, or it is never sent.
@@ -67,8 +73,8 @@ const CANCEL_WORDS = /\b(cancel(?:l?ed|s|ling)?|resched(?:uled?)?|no[ -]?show)\b
 
 // Automatic sync (BSB > Turn on automatic sync). AUTO_SYNC_MINUTES must be 1,
 // 5, 10, 15 or 30. An automatic run never cancels more than AUTO_MAX_CANCELS
-// bookings: above that (e.g. a tab was deleted) all its cancellations wait for
-// someone to confirm them with BSB > Send to BSB.
+// bookings in one shop: above that (e.g. a tab was deleted) that shop's
+// cancellations wait for a person to confirm them with BSB > Send to BSB.
 const AUTO_SYNC_MINUTES = 10;
 const AUTO_MAX_CANCELS = 5;
 
@@ -89,14 +95,17 @@ const SEND_DOCUMENT_ID = false;
 // confirms what it does and you want it.
 const BOOKING_OVERRIDE = false;
 
-// Requests are sent in parallel batches. The script stops starting new
-// batches after TIME_BUDGET_MS so it finishes inside Apps Script's 6-minute
-// limit; anything left is sent on the next run.
+// Requests are sent in parallel batches. A run stops starting new batches after
+// TIME_BUDGET_MS and new shops after SHOP_START_BUDGET_MS, so it finishes inside
+// Apps Script's 6-minute limit; anything left goes on the next run.
 const BATCH_SIZE = 20;
 const TIME_BUDGET_MS = 4.5 * 60 * 1000;
+const SHOP_START_BUDGET_MS = 3.5 * 60 * 1000;
 
-const PROP_KEY = 'BSB_API_KEY';
-const PROP_CAL = 'BSB_CALENDAR_ID';
+const PROP_KEY = 'BSB_API_KEY:';           // + workbook ID
+const PROP_ALERT_EMAIL = 'BSB_ALERT_EMAIL';
+const PROP_ALERTED = 'BSB_ALERTED:';       // + workbook ID: hash of the last problem emailed
+const PROP_CURSOR = 'BSB_AUTO_CURSOR';     // shop the next automatic run starts with
 
 // Columns the script adds to each day tab (found by header name, so they can
 // be moved). Time is always column A. BSB Fingerprint is hidden.
@@ -122,34 +131,196 @@ const ST = {
 };
 // Statuses meaning "this row has a live booking in BSB".
 const LIVE = [ST.POSTED, ST.CHANGED, ST.CANCEL, ST.UPDATE_BY_HAND, ST.REMOVE_BY_HAND];
+// Typed into BSB Status by a person after fixing a booking in BSB by hand.
+const FIXED_RE = /^fixed\b/i;
 
 // ---- Menu -----------------------------------------------------------------
 
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('BSB')
-    .addItem('Prepare day tabs', 'prepareDayTabs')
-    .addItem('Set API key', 'setApiKey')
-    .addItem('List calendars', 'listCalendars')
-    .addItem('Set calendar ID', 'setCalendarId')
+    .addItem('Set up hub', 'setUpHub')
+    .addItem('Set API key for a shop', 'setApiKey')
+    .addItem('List calendars for a shop', 'listCalendars')
     .addItem('Load calendar slots', 'loadCalendarSlots')
+    .addItem('Prepare shop workbooks', 'prepareShopWorkbooks')
     .addSeparator()
-    .addItem('Check rows (sends nothing)', 'checkRows')
-    .addItem('Send to BSB', 'postBookings')
+    .addItem('Check all shops (sends nothing)', 'checkRows')
+    .addItem('Send to BSB (all shops)', 'postBookings')
+    .addItem('Send to BSB (one shop)', 'postOneShop')
     .addSeparator()
     .addItem('Turn on automatic sync', 'turnOnAutoSync')
     .addItem('Turn off automatic sync', 'turnOffAutoSync')
-    .addSeparator()
-    .addItem('Mark selected rows fixed by hand', 'markFixedByHand')
+    .addItem('Set alert email', 'setAlertEmail')
     .addToUi();
+}
+
+// ---- Shops ----------------------------------------------------------------
+
+/** Creates the BSB Shops tab (or adds missing columns to it). */
+function setUpHub() {
+  const ss = SpreadsheetApp.getActive();
+  shopsSheet_(ss);
+  SpreadsheetApp.getUi().alert('Fill in one row per shop on the "' + SHOPS_SHEET + '" tab: ' +
+    'Shop (a short name), Workbook (link to the shop\'s hail schedule), BSB environment (' +
+    Object.keys(BASE_URLS).join(', ') + '), Calendar ID, On (Yes/No). Then BSB > Set API key for a shop.');
+}
+
+function shopsSheet_(ss) {
+  let sh = ss.getSheetByName(SHOPS_SHEET);
+  if (!sh) { sh = ss.insertSheet(SHOPS_SHEET); }
+  const head = sh.getLastColumn() ? sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0] : [];
+  let next = lastHeaderCol_(head) + 1;
+  SHOP_COLS.forEach(function (h) {
+    if (findCol_(head, h) !== -1) return;
+    if (next > sh.getMaxColumns()) sh.insertColumnsAfter(sh.getMaxColumns(), next - sh.getMaxColumns());
+    sh.getRange(1, next, 1, 1).setValue(h).setFontWeight('bold');
+    next++;
+  });
+  return sh;
+}
+
+/** Rows of the BSB Shops tab. */
+function readShops_(ss) {
+  const sh = ss.getSheetByName(SHOPS_SHEET);
+  if (!sh || sh.getLastRow() < 2) return [];
+  const all = sh.getRange(1, 1, sh.getLastRow(), Math.max(sh.getLastColumn(), 1)).getDisplayValues();
+  const c = {};
+  SHOP_COLS.forEach(function (h) { c[h] = findCol_(all[0], h); });
+  const get = function (r, h) { return c[h] === -1 ? '' : String(r[c[h]] || '').trim(); };
+  const props = PropertiesService.getScriptProperties();
+  const out = [];
+  all.slice(1).forEach(function (r, i) {
+    const name = get(r, 'Shop'), ref = get(r, 'Workbook');
+    if (!name && !ref) return;
+    const id = workbookId_(ref);
+    out.push({
+      row: i + 2, name: name || ref, ref: ref, id: id,
+      env: get(r, 'BSB environment').toUpperCase().replace(/\s+/g, '_'),
+      calendarId: get(r, 'Calendar ID'),
+      on: /^(y|yes|on|true|1)$/i.test(get(r, 'On')),
+      key: id ? props.getProperty(PROP_KEY + id) : null,
+    });
+  });
+  return out;
+}
+
+/** Workbook link or bare ID -> ID. */
+function workbookId_(ref) {
+  const m = String(ref || '').match(/\/d\/([A-Za-z0-9_-]{20,})/);
+  if (m) return m[1];
+  return /^[A-Za-z0-9_-]{20,}$/.test(String(ref || '').trim()) ? String(ref).trim() : '';
+}
+
+/** Writes the script-managed columns of a shop's row. */
+function writeShopStatus_(ss, shop, fields) {
+  if (!ss.getSheetByName(SHOPS_SHEET)) return;
+  const sh = shopsSheet_(ss); // adds any missing column
+  const head = sh.getRange(1, 1, 1, Math.max(sh.getLastColumn(), 1)).getDisplayValues()[0];
+  Object.keys(fields).forEach(function (h) {
+    const c = findCol_(head, h);
+    if (c !== -1) sh.getRange(shop.row, c + 1, 1, 1).setValue(fields[h]);
+  });
+}
+
+/** One shop picked by name (asks only when there is more than one). */
+function chooseShop_(ui, title, shops) {
+  if (!shops.length) { ui.alert('No shops yet. Use BSB > Set up hub and fill in the "' + SHOPS_SHEET + '" tab.'); return null; }
+  if (shops.length === 1) return shops[0];
+  const r = ui.prompt(title, 'Which shop? Type its name as on the "' + SHOPS_SHEET + '" tab:\n' +
+    shops.map(function (s) { return s.name; }).join(', '), ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return null;
+  const want = norm_(r.getResponseText());
+  const hit = shops.filter(function (s) { return norm_(s.name) === want; })[0];
+  if (!hit) ui.alert('No shop named "' + r.getResponseText().trim() + '".');
+  return hit || null;
+}
+
+/** Opens a shop's workbook; null plus a reason when it cannot. */
+function openShop_(hub, shop) {
+  if (!shop.id) return { error: 'The Workbook column needs the link to the shop\'s workbook.' };
+  if (!BASE_URLS[shop.env]) return { error: 'BSB environment must be one of ' + Object.keys(BASE_URLS).join(', ') + '.' };
+  try {
+    return { ss: hub.getId && hub.getId() === shop.id ? hub : SpreadsheetApp.openById(shop.id) };
+  } catch (e) {
+    return { error: 'Cannot open the workbook (' + e.message + '). The hub\'s Google account needs edit access to it.' };
+  }
+}
+
+function setApiKey() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActive();
+  const shop = chooseShop_(ui, 'API key', readShops_(ss));
+  if (!shop) return;
+  if (!shop.id) { ui.alert('Put the link to ' + shop.name + '\'s workbook in the Workbook column first.'); return; }
+  const r = ui.prompt('API key for ' + shop.name, 'Paste the BSB Open API key for ' + shop.name +
+    ' (created in that shop\'s BSB location, ' + (shop.env || 'PROD') + '):', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK || !r.getResponseText().trim()) return;
+  PropertiesService.getScriptProperties().setProperty(PROP_KEY + shop.id, r.getResponseText().trim());
+  writeShopStatus_(ss, shop, { 'API key': 'set' });
+  ui.alert('API key for ' + shop.name + ' saved.');
+}
+
+function setAlertEmail() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const r = ui.prompt('Alert email', 'Email address(es) to notify when a shop needs attention (comma-separated). ' +
+    'Currently: ' + (props.getProperty(PROP_ALERT_EMAIL) || 'none') + '. Leave blank to stop emails.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const v = r.getResponseText().trim();
+  if (v) props.setProperty(PROP_ALERT_EMAIL, v); else props.deleteProperty(PROP_ALERT_EMAIL);
+  ui.alert(v ? 'Alerts go to ' + v + '.' : 'Alert emails are off.');
+}
+
+/** GET /calendars for one shop -> BSB Calendars tab. */
+function listCalendars() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActive();
+  const shop = chooseShop_(ui, 'List calendars', readShops_(ss));
+  if (!shop) return;
+  if (!shop.key) { ui.alert('Set the API key for ' + shop.name + ' first.'); return; }
+  if (!BASE_URLS[shop.env]) { ui.alert('Set the BSB environment for ' + shop.name + ' (' + Object.keys(BASE_URLS).join(', ') + ').'); return; }
+  const url = BASE_URLS[shop.env] + '/calendars';
+  let code, body;
+  try {
+    const res = UrlFetchApp.fetch(url, { method: 'get', headers: { 'X-Booster-API-Key': shop.key }, muteHttpExceptions: true });
+    code = res.getResponseCode();
+    body = redact_(res.getContentText(), shop.key);
+  } catch (e) {
+    ui.alert('Could not reach BSB: ' + redact_(e.message, shop.key));
+    return;
+  }
+  // Swagger: { data: { openApiBookingCalendars: [ { id, name, description } ] } }
+  const parsed = parseJson_(body);
+  const list = parsed && parsed.data && parsed.data.openApiBookingCalendars;
+  const sh = ss.getSheetByName(CALENDARS_SHEET) || ss.insertSheet(CALENDARS_SHEET);
+  sh.clearContents();
+  let rows;
+  if (code >= 200 && code < 300 && Array.isArray(list)) {
+    rows = [['Shop', 'Calendar name', 'Calendar ID', 'Description']];
+    list.forEach(function (c) { rows.push([shop.name, c.name || '', c.id || '', c.description || '']); });
+    if (rows.length === 1) rows.push([shop.name, '(BSB returned no calendars)', '', '']);
+  } else {
+    rows = [['Shop', 'HTTP code', 'BSB response', 'Address used (' + shop.env + ')'],
+            [shop.name, code, body.substring(0, 5000), url]];
+    if (code === 401) rows.push(['', '', 'BSB did not accept the API key. The key must come from the same BSB ' +
+      'environment (staging or production) and region (US or Canada) as the shop\'s BSB environment column.', '']);
+  }
+  sh.getRange(1, 3, rows.length, 1).setNumberFormat('@'); // keep IDs as text
+  sh.getRange(1, 1, rows.length, 4).setValues(rows);
+  ui.alert(Array.isArray(list)
+    ? 'Found ' + list.length + ' calendar(s) for ' + shop.name + '. See the "' + CALENDARS_SHEET +
+      '" tab, then copy the ID into the shop\'s Calendar ID column.'
+    : 'BSB answered ' + code + '. See the "' + CALENDARS_SHEET + '" tab.');
 }
 
 // ---- Calendar slots (managed calendars) -----------------------------------
 // A BSB calendar with a slot pattern ("managed") only takes bookings that name
-// one of its slots (calendarPatternItemId). The Open API has no documented way
-// to read the pattern, so a person pastes the pattern the BSB web app loads
-// (GET .../v1/calendars/{id}/calendarPatterns, browser Network tab) and the
-// script keeps weekday + local start time -> slot ID in the "BSB Slots" tab.
+// one of its slots (calendarPatternItemId) and its weekday (dateType). The Open
+// API has no documented way to read the pattern, so a person pastes the pattern
+// the BSB web app loads (GET .../v1/calendars/{id}/calendarPatterns, browser
+// Network tab) and the script keeps weekday + local start time -> slot ID in
+// the hub's "BSB Slots" tab, per calendar.
 
 const DAY_NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
 
@@ -157,7 +328,8 @@ function loadCalendarSlots() {
   const html = HtmlService.createHtmlOutput(
     '<div style="font:13px Arial,sans-serif">' +
     '<p>In BSB, open the calendar with the browser\'s Network tab showing (F12), find the ' +
-    '<b>calendarPatterns</b> request, and paste its <b>Response</b> here. Not the Headers.</p>' +
+    '<b>calendarPatterns</b> request, and paste its <b>Response</b> here. Not the Headers. ' +
+    'Slots already loaded for other calendars are kept.</p>' +
     '<textarea id="t" style="width:100%;height:300px;font:11px monospace"></textarea>' +
     '<p><button id="b" onclick="go()">Save slots</button> <span id="m"></span></p></div>' +
     '<script>function go(){var b=document.getElementById("b"),m=document.getElementById("m");' +
@@ -169,7 +341,7 @@ function loadCalendarSlots() {
   SpreadsheetApp.getUi().showModalDialog(html, 'Load calendar slots');
 }
 
-/** Called from the dialog. Returns a message for the person. */
+/** Called from the dialog. Replaces that calendar's slots. Returns a message. */
 function saveCalendarSlots(text) {
   const parsed = parseJson_(String(text || '').trim());
   const days = parsed && deepFind_(parsed, 'bodyShopCalendarPatternDay');
@@ -178,28 +350,33 @@ function saveCalendarSlots(text) {
   const ss = SpreadsheetApp.getActive();
   const tz = String(pattern.siteTimeZone || ss.getSpreadsheetTimeZone());
   const calId = String(pattern.calendarId || deepFind_(parsed, 'calendarId') || '');
-  const rows = [['Day', 'Start', 'End', 'Slot ID', 'Calendar ID', 'Loaded']];
+  const HEAD = ['Day', 'Start', 'End', 'Slot ID', 'Calendar ID', 'Loaded'];
   const loaded = new Date();
+  const mine = [];
   days.forEach(function (d) {
     (d.patternItems || []).forEach(function (it) {
       if (!it || !it._id || !it.StartTime) return;
       const st = new Date(it.StartTime), en = new Date(it.EndTime || it.StartTime);
-      rows.push([String(d.dateType || '').toUpperCase(), Utilities.formatDate(st, tz, 'HH:mm'),
+      mine.push([String(d.dateType || '').toUpperCase(), Utilities.formatDate(st, tz, 'HH:mm'),
         Utilities.formatDate(en, tz, 'HH:mm'), String(it._id), calId, loaded]);
     });
   });
-  if (rows.length === 1) throw new Error('The pattern has no slots.');
+  if (!mine.length) throw new Error('The pattern has no slots.');
   const sh = ss.getSheetByName(SLOTS_SHEET) || ss.insertSheet(SLOTS_SHEET);
+  const others = sh.getLastRow() > 1
+    ? sh.getRange(2, 1, sh.getLastRow() - 1, HEAD.length).getValues().filter(function (r) { return String(r[4]).trim() !== calId; })
+    : [];
+  const rows = [HEAD].concat(others, mine);
   sh.clearContents();
   sh.getRange(1, 1, rows.length, 5).setNumberFormat('@');
-  sh.getRange(1, 1, rows.length, 6).setValues(rows);
-  const cur = PropertiesService.getScriptProperties().getProperty(PROP_CAL);
-  return 'Saved ' + (rows.length - 1) + ' slots.' + (cur && calId && cur !== calId
-    ? ' Note: these are for calendar ' + calId + ', but the calendar ID set is ' + cur + '. Slots are only used for their own calendar.'
-    : '');
+  sh.getRange(1, 1, rows.length, HEAD.length).setValues(rows);
+  const shop = readShops_(ss).filter(function (s) { return s.calendarId === calId; })[0];
+  return 'Saved ' + mine.length + ' slots for calendar ' + calId + (shop
+    ? ' (' + shop.name + ').'
+    : '. No shop on the "' + SHOPS_SHEET + '" tab has this calendar ID yet; they are used once one does.');
 }
 
-/** weekday|HH:mm -> { id, end } for this calendar, or null if it has no loaded slots. */
+/** weekday|HH:mm -> { id, day, end } for this calendar, or null if it has no loaded slots. */
 function slotMap_(ss, calendarId) {
   const sh = ss.getSheetByName(SLOTS_SHEET);
   if (!sh || sh.getLastRow() < 2) return null;
@@ -207,7 +384,7 @@ function slotMap_(ss, calendarId) {
   const map = {};
   let any = false;
   v.forEach(function (r) {
-    if (String(r[4]).trim() && String(r[4]).trim() !== calendarId) return;
+    if (String(r[4]).trim() !== calendarId) return;
     const t = parseTime_(r[1]);
     if (!t || !String(r[3]).trim()) return;
     const e = parseTime_(r[2]);
@@ -225,12 +402,22 @@ function weekday_(ymd) {
 
 // ---- Setup ----------------------------------------------------------------
 
-function prepareDayTabs() {
-  const tabs = dayTabs_(now_());
-  tabs.forEach(function (t) { ensureColumns_(t.sheet); });
-  SpreadsheetApp.getUi().alert(
-    'Prepared ' + tabs.length + ' day tab(s). Times are read in the spreadsheet time zone (' +
-    SpreadsheetApp.getActive().getSpreadsheetTimeZone() + '). It must match the shop\'s time zone.');
+/** Adds the BSB columns to every day tab of every shop workbook. */
+function prepareShopWorkbooks() {
+  const ui = SpreadsheetApp.getUi();
+  const hub = SpreadsheetApp.getActive();
+  const shops = readShops_(hub);
+  if (!shops.length) { ui.alert('No shops yet. Use BSB > Set up hub first.'); return; }
+  const lines = shops.map(function (shop) {
+    const o = openShop_(hub, shop);
+    if (o.error) { writeShopStatus_(hub, shop, { 'Needs attention': o.error }); return shop.name + ': ' + o.error; }
+    const tabs = dayTabs_(o.ss, now_());
+    tabs.forEach(function (t) { ensureColumns_(t.sheet); });
+    const msg = 'Prepared ' + tabs.length + ' day tab(s). Time zone ' + o.ss.getSpreadsheetTimeZone() + '.';
+    writeShopStatus_(hub, shop, { 'Last result': msg, 'API key': shop.key ? 'set' : 'MISSING' });
+    return shop.name + ': ' + msg;
+  });
+  ui.alert(lines.join('\n') + '\n\nEach workbook\'s time zone (File > Settings) must be the shop\'s own; times are read in it.');
 }
 
 /** Adds any missing ADDED columns to the right of the existing data. */
@@ -257,86 +444,142 @@ function ensureColumns_(sh) {
   });
 }
 
-function setApiKey() { promptProp_(PROP_KEY, 'API key', 'Paste the BSB Open API key for this shop:'); }
-function setCalendarId() { promptProp_(PROP_CAL, 'Calendar ID', 'Paste the ID of the BSB calendar to book into (from the BSB Calendars tab):'); }
-
-function promptProp_(prop, title, msg) {
-  const ui = SpreadsheetApp.getUi();
-  const r = ui.prompt(title, msg, ui.ButtonSet.OK_CANCEL);
-  if (r.getSelectedButton() !== ui.Button.OK || !r.getResponseText().trim()) return;
-  PropertiesService.getScriptProperties().setProperty(prop, r.getResponseText().trim());
-  ui.alert(title + ' saved.');
-}
-
-/** GET /calendars -> BSB Calendars tab with Name, Calendar ID, Description. */
-function listCalendars() {
-  const ui = SpreadsheetApp.getUi();
-  const key = PropertiesService.getScriptProperties().getProperty(PROP_KEY);
-  if (!key) { ui.alert('Set the API key first.'); return; }
-  let code, body;
-  try {
-    const res = UrlFetchApp.fetch(BASE_URLS[ENV] + '/calendars', {
-      method: 'get', headers: { 'X-Booster-API-Key': key }, muteHttpExceptions: true,
-    });
-    code = res.getResponseCode();
-    body = redact_(res.getContentText(), key);
-  } catch (e) {
-    ui.alert('Could not reach BSB: ' + redact_(e.message, key));
-    return;
-  }
-  // Swagger: { data: { openApiBookingCalendars: [ { id, name, description } ] } }
-  const parsed = parseJson_(body);
-  const list = parsed && parsed.data && parsed.data.openApiBookingCalendars;
-  const ss = SpreadsheetApp.getActive();
-  const sh = ss.getSheetByName(CALENDARS_SHEET) || ss.insertSheet(CALENDARS_SHEET);
-  sh.clearContents();
-  let rows;
-  if (code >= 200 && code < 300 && Array.isArray(list)) {
-    rows = [['Calendar name', 'Calendar ID', 'Description']];
-    list.forEach(function (c) { rows.push([c.name || '', c.id || '', c.description || '']); });
-    if (rows.length === 1) rows.push(['(BSB returned no calendars)', '', '']);
-  } else {
-    rows = [['HTTP code', 'BSB response', 'Address used (ENV = ' + ENV + ')'],
-            [code, body.substring(0, 5000), BASE_URLS[ENV] + '/calendars']];
-    if (code === 401) rows.push(['', 'BSB did not accept the API key. The key must come from the same BSB ' +
-      'environment (staging or production) and region (US or Canada) as ENV at the top of the script.', '']);
-  }
-  sh.getRange(1, 2, rows.length, 1).setNumberFormat('@'); // keep IDs as text
-  sh.getRange(1, 1, rows.length, 3).setValues(rows);
-  ui.alert(Array.isArray(list)
-    ? 'Found ' + list.length + ' calendar(s). See the "' + CALENDARS_SHEET + '" tab, then use BSB > Set calendar ID.'
-    : 'BSB answered ' + code + '. See the "' + CALENDARS_SHEET + '" tab.');
-}
-
 // ---- Check / send ---------------------------------------------------------
 
-function checkRows() { withLock_(function () { run_('check'); }); }
-function postBookings() { withLock_(function () { run_('send'); }); }
+function checkRows() { withLock_(function () { manual_('check'); }); }
+function postBookings() { withLock_(function () { manual_('send'); }); }
+function postOneShop() { withLock_(function () { manual_('send', true); }); }
 
 function withLock_(fn) {
-  const lock = LockService.getDocumentLock();
+  const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) {
-    SpreadsheetApp.getUi().alert('Someone else is running a BSB check or send on this workbook (or the automatic sync is running). Try again in a minute.');
+    SpreadsheetApp.getUi().alert('A BSB check or send is already running (by someone else or the automatic sync). Try again in a minute.');
     return;
   }
   try { fn(); } finally { lock.releaseLock(); }
 }
 
+/**
+ * Check: mark rows in every shop that is On. Send: check, show the counts per
+ * shop, and only after OK send each shop's changes. A shop whose sheet gained
+ * changes between the check and the send is skipped (send again to see them).
+ */
+function manual_(mode, oneShop) {
+  const ui = SpreadsheetApp.getUi();
+  const hub = SpreadsheetApp.getActive();
+  const all = readShops_(hub);
+  let shops = all.filter(function (s) { return s.on; });
+  if (oneShop) {
+    const s = chooseShop_(ui, 'Send to BSB', all);
+    if (!s) return;
+    shops = [s];
+  }
+  if (!shops.length) { ui.alert('No shop is On. Fill in the "' + SHOPS_SHEET + '" tab (On = Yes).'); return; }
+  let skipped = '';
+  if (mode === 'send') {
+    const why = function (s) { return !s.key ? 'no API key' : !s.calendarId ? 'no Calendar ID' : ''; };
+    const notReady = shops.filter(why);
+    if (notReady.length) {
+      skipped = '\n\nNot sent, set up first: ' + notReady.map(function (s) { return s.name + ' (' + why(s) + ')'; }).join(', ') + '.';
+      shops = shops.filter(function (s) { return !why(s); });
+      if (!shops.length) { ui.alert('Nothing sent.' + skipped + ' Use BSB > Set API key for a shop and fill in the Calendar ID column.'); return; }
+    }
+  }
+  const t0 = clock_();
+  const checked = runShops_(hub, 'check', shops, { t0: t0 });
+  const blocks = checked.map(function (r) { return '== ' + r.shop.name + ' ==\n' + (r.summary || r.error); });
+  if (mode === 'check') {
+    ui.alert('Check complete (nothing sent).\n\n' + blocks.join('\n\n') + notReached_(shops, checked));
+    return;
+  }
+  const todo = checked.filter(function (r) { return r.total > 0; });
+  const total = todo.reduce(function (a, r) { return a + r.total; }, 0);
+  if (!total) { ui.alert('Nothing to send.\n\n' + blocks.join('\n\n') + notReached_(shops, checked) + skipped); return; }
+  const ok = ui.alert('Send ' + total + ' change(s) to BSB?\n\n' + todo.map(function (r) {
+    const k = r.counts;
+    return '== ' + r.shop.name + ' (' + r.shop.env + ') ==\n' + k.ready + ' new booking(s)\n' + k.update +
+      ' time/date/detail change(s)\n' + k.contact + ' phone/email change(s)\n' + k.replace + ' replacement(s)\n' +
+      (k.cancel + k.orphan) + ' cancellation(s)' + (r.warnings.length ? '\nWARNINGS\n' + r.warnings.join('\n') : '');
+  }).join('\n\n') + skipped, ui.ButtonSet.OK_CANCEL);
+  if (ok !== ui.Button.OK) return;
+  const max = {};
+  todo.forEach(function (r) { max[r.shop.row] = r.total; });
+  const sent = runShops_(hub, 'send', todo.map(function (r) { return r.shop; }), { t0: t0, maxTotal: max });
+  notify_(hub, sent);
+  ui.alert('Done.\n\n' + sent.map(function (r) { return '== ' + r.shop.name + ' ==\n' + (r.doneMsg || r.error); }).join('\n\n') +
+    notReached_(todo.map(function (r) { return r.shop; }), sent));
+}
+
+function notReached_(shops, results) {
+  const n = shops.length - results.length;
+  return n > 0 ? '\n\nNot reached (ran out of time): ' + shops.slice(results.length).map(function (s) { return s.name; }).join(', ') +
+    '. Run it again.' : '';
+}
+
+/**
+ * Runs one mode over several shops, one after another, until the time budget
+ * is spent. Each shop's outcome goes to its row on the BSB Shops tab.
+ */
+function runShops_(hub, mode, shops, opts) {
+  const out = [];
+  const slotsByCal = {};
+  for (let k = 0; k < shops.length; k++) {
+    const shop = shops[k];
+    if (k > 0 && clock_() - opts.t0 > SHOP_START_BUDGET_MS) break;
+    let res;
+    try {
+      const o = openShop_(hub, shop);
+      if (o.error) res = { error: o.error };
+      else if (mode !== 'check' && !shop.key) res = { error: 'No API key. Use BSB > Set API key for a shop.' };
+      else if (mode !== 'check' && !shop.calendarId) res = { error: 'No Calendar ID. Use BSB > List calendars for a shop.' };
+      else {
+        if (shop.calendarId && !(shop.calendarId in slotsByCal)) slotsByCal[shop.calendarId] = slotMap_(hub, shop.calendarId);
+        res = run_(mode, {
+          name: shop.name, ss: o.ss, key: shop.key, env: shop.env, calendarId: shop.calendarId,
+          slots: shop.calendarId ? slotsByCal[shop.calendarId] : null,
+        }, { t0: opts.t0, maxTotal: opts.maxTotal ? opts.maxTotal[shop.row] : undefined });
+      }
+    } catch (e) {
+      res = { error: 'Failed: ' + redact_(e.message, shop.key) };
+    }
+    res.shop = shop;
+    res.warnings = res.warnings || [];
+    if (res.error) res.attention = res.error;
+    const fields = { 'API key': shop.key ? 'set' : 'MISSING', 'Needs attention': res.attention || '' };
+    if (mode !== 'check') { fields['Last run'] = now_(); fields['Last result'] = res.oneLine || res.error || ''; }
+    else if (res.oneLine) fields['Last result'] = 'Check: ' + res.oneLine;
+    writeShopStatus_(hub, shop, fields);
+    if (res.log && res.log.length) hubLog_(hub, res.log.map(function (l) { return [l[0], shop.name].concat(l.slice(1)); }));
+    out.push(res);
+  }
+  return out;
+}
+
 // ---- Automatic sync ---------------------------------------------------------
 
 /**
- * Time-driven trigger target. Sends new bookings, changes and cancellations
- * without a dialog. More than AUTO_MAX_CANCELS cancellations in one run are
- * held for a person to confirm with "Send to BSB". Results go to the log tab.
+ * Time-driven trigger target. For each shop that is On: sends new bookings,
+ * changes and cancellations without a dialog. More than AUTO_MAX_CANCELS
+ * cancellations in one shop are held for a person to confirm with Send to BSB.
+ * Shops are taken in turn, starting where the last run stopped.
  */
 function autoSync() {
-  const lock = LockService.getDocumentLock();
+  const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return; // someone is sending by hand; try next time
+  const hub = SpreadsheetApp.getActive();
+  const props = PropertiesService.getScriptProperties();
   try {
-    run_('auto');
+    const shops = readShops_(hub).filter(function (s) { return s.on; });
+    if (!shops.length) { hubStatus_(hub, 'Automatic sync ' + now_().toISOString() + ': no shop is On.', null); return; }
+    const start = Number(props.getProperty(PROP_CURSOR) || 0) % shops.length;
+    const order = shops.slice(start).concat(shops.slice(0, start));
+    const res = runShops_(hub, 'auto', order, { t0: clock_() });
+    props.setProperty(PROP_CURSOR, String(res.length < order.length ? (start + res.length) % shops.length : 0));
+    notify_(hub, res);
+    hubStatus_(hub, 'Automatic sync ' + now_().toISOString() + ': ' + res.length + ' of ' + shops.length + ' shop(s) synced' +
+      (res.length < order.length ? ' (the rest go first next time)' : '') + '.', res);
   } catch (e) {
-    const key = PropertiesService.getScriptProperties().getProperty(PROP_KEY);
-    writeLog_([], 'Automatic sync FAILED at ' + now_().toISOString() + ': ' + redact_(e.message, key), '');
+    hubStatus_(hub, 'Automatic sync FAILED at ' + now_().toISOString() + ': ' + e.message, null);
   } finally {
     lock.releaseLock();
   }
@@ -344,19 +587,24 @@ function autoSync() {
 
 function turnOnAutoSync() {
   const ui = SpreadsheetApp.getUi();
-  const props = PropertiesService.getScriptProperties();
-  if (!props.getProperty(PROP_KEY) || !props.getProperty(PROP_CAL)) { ui.alert('Set the API key and calendar ID first.'); return; }
+  const shops = readShops_(SpreadsheetApp.getActive()).filter(function (s) { return s.on; });
+  const ready = shops.filter(function (s) { return s.key && s.calendarId && s.id && BASE_URLS[s.env]; });
+  if (!ready.length) { ui.alert('No shop is ready: each needs On = Yes, a workbook link, a BSB environment, an API key and a calendar ID.'); return; }
+  const notReady = shops.filter(function (s) { return ready.indexOf(s) === -1; });
   const ok = ui.alert('Turn on automatic sync?',
     'Every ' + AUTO_SYNC_MINUTES + ' minutes the script will send new appointments, changes and cancellations from ' +
-    'the day tabs to BSB ' + ENV + ' without asking first.\n\n' +
-    'If more than ' + AUTO_MAX_CANCELS + ' bookings would be cancelled in one go (for example a tab was deleted), ' +
+    'these shops to BSB without asking first:\n' + ready.map(function (s) { return '  ' + s.name + ' (' + s.env + ')'; }).join('\n') +
+    (notReady.length ? '\n\nNot ready, skipped until fixed: ' + notReady.map(function (s) { return s.name; }).join(', ') : '') +
+    '\n\nIf more than ' + AUTO_MAX_CANCELS + ' bookings in one shop would be cancelled in one go (for example a tab was deleted), ' +
     'those cancellations wait until someone confirms them with BSB > Send to BSB.\n\n' +
-    'Each run is recorded on the "' + LOG_SHEET + '" tab. It runs under your Google account.',
+    'Runs are recorded on the "' + HUB_LOG_SHEET + '" tab here and the "' + LOG_SHEET + '" tab in each shop workbook. ' +
+    'It runs under your Google account: use a shared account that will not leave.',
     ui.ButtonSet.OK_CANCEL);
   if (ok !== ui.Button.OK) return;
   deleteAutoTriggers_();
   ScriptApp.newTrigger('autoSync').timeBased().everyMinutes(AUTO_SYNC_MINUTES).create();
-  ui.alert('Automatic sync is on. It runs every ' + AUTO_SYNC_MINUTES + ' minutes.');
+  ui.alert('Automatic sync is on. It runs every ' + AUTO_SYNC_MINUTES + ' minutes.' +
+    (PropertiesService.getScriptProperties().getProperty(PROP_ALERT_EMAIL) ? '' : '\n\nNo alert email is set: use BSB > Set alert email.'));
 }
 
 function turnOffAutoSync() {
@@ -372,32 +620,51 @@ function deleteAutoTriggers_() {
   return n;
 }
 
+/**
+ * Emails the alert address when a shop has a problem that was not already
+ * emailed. A problem is emailed once; when it clears, the next one is new.
+ */
+function notify_(hub, results) {
+  const props = PropertiesService.getScriptProperties();
+  const to = props.getProperty(PROP_ALERT_EMAIL);
+  const fresh = [];
+  results.forEach(function (r) {
+    const id = r.shop.id || r.shop.name;
+    const prev = props.getProperty(PROP_ALERTED + id);
+    if (!r.attention) { if (prev) props.deleteProperty(PROP_ALERTED + id); return; }
+    const h = hash_(r.attention);
+    if (prev === h) return;
+    props.setProperty(PROP_ALERTED + id, h);
+    fresh.push(r);
+  });
+  if (!fresh.length || !to) return;
+  MailApp.sendEmail(to, 'BSB hail sync: ' + fresh.length + ' shop(s) need attention',
+    fresh.map(function (r) { return r.shop.name + ':\n' + r.attention; }).join('\n\n') +
+    '\n\nDetails: the "' + SHOPS_SHEET + '" and "' + HUB_LOG_SHEET + '" tabs of ' + hub.getUrl() +
+    ', and the "' + LOG_SHEET + '" tab of each shop workbook.');
+}
+
 // ---- The run ---------------------------------------------------------------
 
 /**
- * mode: 'check' (mark rows, send nothing), 'send' (confirm in a dialog, then
- * send) or 'auto' (no dialog; large cancellations held).
+ * One shop. mode: 'check' (mark rows, send nothing), 'send' (a person already
+ * confirmed the counts; opts.maxTotal: skip if there are now more changes) or
+ * 'auto' (large cancellations held). shop: {name, ss, key, env, calendarId,
+ * slots}. Shows no dialog; returns
+ * {counts, total, warnings, attention, summary, oneLine, doneMsg, log}.
  */
-function run_(mode) {
+function run_(mode, shop, opts) {
+  opts = opts || {};
   const auto = mode === 'auto';
   const doPost = mode !== 'check';
-  const t0 = clock_();
-  const ui = auto ? null : SpreadsheetApp.getUi();
-  const say = function (msg) { if (ui) ui.alert(msg); };
-  const ss = SpreadsheetApp.getActive();
+  const t0 = opts.t0 === undefined ? clock_() : opts.t0;
+  const ss = shop.ss;
   const tz = ss.getSpreadsheetTimeZone();
   const now = now_();
-  const props = PropertiesService.getScriptProperties();
-  const key = props.getProperty(PROP_KEY);
-  const calendarId = props.getProperty(PROP_CAL);
-  if (doPost && (!key || !calendarId)) {
-    if (auto) writeLog_([], 'Automatic sync skipped at ' + now.toISOString() + ': set the API key and calendar ID first.', '');
-    else say('Set the API key and calendar ID first.');
-    return;
-  }
-
+  const key = shop.key;
+  const calendarId = shop.calendarId;
+  const slots = shop.slots || null;
   const phoneBook = masterPhones_(ss);
-  const slots = calendarId ? slotMap_(ss, calendarId) : null;
   const counts = {
     noSlot: 0, ready: 0, placeholder: 0, missing: 0, past: 0, bad: 0, already: 0, byHand: 0, skippedNote: 0,
     update: 0, contact: 0, replace: 0, cancel: 0, orphan: 0,
@@ -413,7 +680,7 @@ function run_(mode) {
   };
   const reg = registry_(ss, doPost);
 
-  const tabs = dayTabs_(now);
+  const tabs = dayTabs_(ss, now);
   const byDate = {};
   tabs.forEach(function (t) { (byDate[t.ymd] = byDate[t.ymd] || []).push(t.sheet.getName()); });
   Object.keys(byDate).forEach(function (d) {
@@ -436,7 +703,8 @@ function run_(mode) {
       const tabName = sh.getName();
       const where = '"' + tabName + '" row ' + rowNum;
       const rawName = String(row[c.name] || '').trim();
-      const status = String(buf.get('BSB Status', i)).trim();
+      let status = String(buf.get('BSB Status', i)).trim();
+      if (FIXED_RE.test(status)) status = markFixed_(buf, i, t, rawName, reg, tz);
       const live = LIVE.indexOf(status) !== -1;
       const repairId = String(buf.get('BSB Repair ID', i)).trim();
       const bookingId = String(buf.get('BSB Booking ID', i)).trim();
@@ -491,7 +759,7 @@ function run_(mode) {
         ? Utilities.parseDate(t.ymd + ' ' + slot.end, tz, 'yyyy-MM-dd HH:mm')
         : new Date(start.getTime() + SLOT_MINUTES * 60000);
       const noSlotMsg = 'No slot in the BSB calendar on ' + weekday_(t.ymd).toLowerCase() + 's at ' + hhmm +
-        '. Add it to the calendar pattern in BSB, then BSB > Load calendar slots again.';
+        '. Add it to the calendar pattern in BSB, then load the calendar slots in the hub again.';
       const desc = [
         DESCRIPTION_PREFIX,
         c.veh === -1 ? '' : String(row[c.veh] || '').trim(),
@@ -632,15 +900,25 @@ function run_(mode) {
     return lines.join('\n') + (warnings.length ? '\n\nWARNINGS\n' + warnings.join('\n') : '');
   };
 
-  if (!doPost) { reg.save(); say('Check complete (nothing sent).\n\n' + summary()); return; }
+  const result = function (extra) {
+    const attention = [heldNote].concat(warnings,
+      counts.failed ? [counts.failed + ' error(s) from BSB: see the BSB Response column and the "' + LOG_SHEET + '" tab.'] : [],
+      counts.noSlot ? [counts.noSlot + ' row(s) at a time with no slot in the BSB calendar.'] : [],
+      counts.byHand ? [counts.byHand + ' booking(s) to fix in BSB by hand, then type FIXED in the row\'s BSB Status.'] : [])
+      .filter(function (x) { return x; }).join('\n');
+    const checkTotal = counts.ready + counts.update + counts.contact + counts.replace + counts.cancel + counts.orphan;
+    return Object.assign({ counts: counts, total: checkTotal, warnings: warnings, attention: attention,
+      summary: summary(), oneLine: oneLine_(counts, warnings), log: log }, extra || {});
+  };
+  let heldNote = '';
+  if (!doPost) { reg.save(); return result(); }
 
   // Cancellations in an automatic run are held when there are too many.
-  let heldNote = '';
   const destructive = jobs.cancel.length + jobs.replace.length + jobs.orphan.length;
   if (auto && destructive > AUTO_MAX_CANCELS) {
     counts.held = destructive;
     heldNote = destructive + ' cancellation(s) are waiting for a person to confirm (more than ' + AUTO_MAX_CANCELS +
-      ' at once). Check the day tabs, then use BSB > Send to BSB.';
+      ' at once). Check the day tabs, then use BSB > Send to BSB in the hub.';
     jobs.cancel.concat(jobs.replace).forEach(function (j) { logRow('HELD', j.tab, j.row, j.name, j.bookingId, 'Cancellation waiting for confirmation'); });
     jobs.orphan.forEach(function (j) { logRow('HELD', j.tab, '', j.name, j.bookingId, 'Row deleted; cancellation waiting for confirmation'); });
     jobs.cancel = []; jobs.replace = []; jobs.orphan = [];
@@ -650,20 +928,16 @@ function run_(mode) {
     jobs.cancel.length + jobs.orphan.length;
   if (!total) {
     reg.save();
-    if (auto) writeLog_(log, 'Automatic sync ' + now.toISOString() + ': nothing to send. ' + oneLine_(counts, warnings), heldNote);
-    else say('Nothing to send.\n\n' + summary());
-    return;
+    if (auto) writeLog_(ss, log, 'Automatic sync ' + now.toISOString() + ': nothing to send. ' + oneLine_(counts, warnings), heldNote);
+    return result({ doneMsg: 'Nothing to send.' });
   }
-  if (!auto) {
-    const ok = ui.alert('Send ' + total + ' change(s) to BSB ' + ENV + '?\n\n' +
-      jobs.create.length + ' new booking(s)\n' + jobs.update.length + ' time/date/detail change(s)\n' +
-      jobs.contact.length + ' phone/email change(s)\n' + jobs.replace.length + ' replacement(s)\n' +
-      (jobs.cancel.length + jobs.orphan.length) + ' cancellation(s)\n\n' + summary(),
-      ui.ButtonSet.OK_CANCEL);
-    if (ok !== ui.Button.OK) { reg.save(); return; }
+  if (opts.maxTotal !== undefined && total > opts.maxTotal) {
+    reg.save();
+    return result({ doneMsg: 'Not sent: the sheet changed after the check (' + total + ' changes now, ' + opts.maxTotal +
+      ' confirmed). Send again to review them.' });
   }
 
-  const api = apiClient_(key, t0, bufs);
+  const api = apiClient_(key, BASE_URLS[shop.env], t0, bufs);
   const stamp = function (j) { if (j.buf) j.buf.set('BSB Posted At', j.i, now_()); };
   const fail = function (j, r, action) {
     const msg = r.code ? 'ERROR ' + r.code + ': ' + r.body : 'ERROR: ' + r.body;
@@ -805,9 +1079,38 @@ function run_(mode) {
     '\nPhone/email changes: ' + counts.contactUpdated + '\nCancelled: ' + counts.cancelled + '\nErrors: ' + counts.failed +
     (counts.notSent ? '\n\nNot sent (ran out of time): ' + counts.notSent + '. Run Send to BSB again.' : '') +
     (counts.failed ? '\n\nSee the BSB Response column and the "' + LOG_SHEET + '" tab.' : '');
-  writeLog_(log, (auto ? 'Automatic sync ' : 'Manual send ') + now.toISOString() + ': ' + doneMsg.replace(/\n+/g, '; ') +
-    (warnings.length ? ' Warnings: ' + warnings.length + '.' : ''), [heldNote].concat(warnings).filter(function (s) { return s; }).join('\n'));
-  say('Done.\n' + doneMsg);
+  const res = result({ doneMsg: doneMsg });
+  res.oneLine = doneMsg.replace(/\n+/g, '; ');
+  writeLog_(ss, log, (auto ? 'Automatic sync ' : 'Manual send ') + now.toISOString() + ': ' + res.oneLine +
+    (warnings.length ? ' Warnings: ' + warnings.length + '.' : ''), res.attention);
+  return res;
+}
+
+/**
+ * A person typed FIXED in BSB Status after fixing the booking in BSB by hand.
+ * Name still there: the booking now matches the row (POSTED). Name gone or a
+ * cancel note: the booking was removed (CANCELLED). Returns the new status.
+ */
+function markFixed_(buf, i, tab, rawName, reg, tz) {
+  const repairId = String(buf.get('BSB Repair ID', i)).trim();
+  const notes = buf.cols.notes === -1 ? '' : String(buf.display[i][buf.cols.notes] || '');
+  const time = parseTime_(buf.display[i][0]);
+  if (rawName && time && !CANCEL_WORDS.test(notes) && !CANCEL_WORDS.test(rawName)) {
+    const hhmm = pad_(time.h) + ':' + pad_(time.m);
+    buf.set('BSB Fingerprint', i, fingerprint_(rawName, tab.ymd, hhmm));
+    buf.set('BSB Status', i, ST.POSTED);
+    buf.set('BSB Response', i, 'Marked as fixed in BSB by hand.');
+    if (repairId) reg.set(repairId, { tab: tab.sheet.getName(), name: rawName, state: 'LIVE',
+      start: Utilities.parseDate(tab.ymd + ' ' + hhmm, tz, 'yyyy-MM-dd HH:mm') });
+    return ST.POSTED;
+  }
+  if (repairId) reg.set(repairId, { state: 'CANCELLED' });
+  buf.set('BSB Status', i, ST.CANCELLED);
+  buf.set('BSB Response', i, 'Marked as removed in BSB by hand' + (repairId ? ' (was repair ' + repairId + ').' : '.'));
+  buf.set('BSB Repair ID', i, '');
+  buf.set('BSB Booking ID', i, '');
+  buf.set('BSB Fingerprint', i, '');
+  return ST.CANCELLED;
 }
 
 function oneLine_(counts, warnings) {
@@ -823,7 +1126,7 @@ function oneLine_(counts, warnings) {
  * before each batch (so repair IDs are saved before they are sent) and stops
  * starting batches once the time budget is spent.
  */
-function apiClient_(key, t0, bufs) {
+function apiClient_(key, base, t0, bufs) {
   const self = { skipped: 0 };
   self.run = function (jobs, build, done) {
     for (let s = 0; s < jobs.length; s += BATCH_SIZE) {
@@ -833,7 +1136,7 @@ function apiClient_(key, t0, bufs) {
       const reqs = chunk.map(function (j) {
         const b = build(j);
         const r = {
-          url: (b.root ? apiRoot_() : BASE_URLS[ENV]) + b.path, method: b.method,
+          url: (b.root ? base.replace(/\/v1$/, '') : base) + b.path, method: b.method,
           headers: { 'X-Booster-API-Key': key }, muteHttpExceptions: true,
         };
         if (b.body) { r.contentType = 'application/json'; r.payload = JSON.stringify(b.body); }
@@ -858,8 +1161,6 @@ function apiClient_(key, t0, bufs) {
   };
   return self;
 }
-
-function apiRoot_() { return BASE_URLS[ENV].replace(/\/v1$/, ''); }
 
 function asResult_(res) {
   const code = res.getResponseCode();
@@ -945,8 +1246,7 @@ function repairIdsOutsideDayTabs_(ss, tabs) {
  * "BSB Sync Log" tab: A1 last run, A2 anything waiting for a person, then one
  * row per action, newest first, LOG_KEEP rows kept.
  */
-function writeLog_(entries, status, attention) {
-  const ss = SpreadsheetApp.getActive();
+function writeLog_(ss, entries, status, attention) {
   const HEAD = ['When', 'Run', 'Action', 'Tab', 'Row', 'Customer', 'Booking ID', 'BSB answer'];
   const sh = ss.getSheetByName(LOG_SHEET) || ss.insertSheet(LOG_SHEET);
   let old = [];
@@ -961,45 +1261,30 @@ function writeLog_(entries, status, attention) {
   if (rows.length) sh.getRange(4, 1, rows.length, HEAD.length).setValues(rows);
 }
 
-/** Menu: after fixing a booking in BSB by hand, clear the flag on selected rows. */
-function markFixedByHand() {
-  const ui = SpreadsheetApp.getUi();
-  const sh = SpreadsheetApp.getActiveSheet();
-  const tab = dayTabs_(now_()).filter(function (t) { return t.sheet.getName() === sh.getName(); })[0];
-  if (!tab) { ui.alert('Select rows on a day tab first.'); return; }
-  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
-  const range = sh.getActiveRange();
-  const buf = tabBuf_(sh);
-  const reg = registry_(SpreadsheetApp.getActive(), true);
-  let n = 0;
-  for (let r = range.getRow(); r < range.getRow() + range.getNumRows(); r++) {
-    const i = r - 2;
-    if (i < 0 || i >= buf.n) continue;
-    const status = String(buf.get('BSB Status', i)).trim();
-    if (status === ST.UPDATE_BY_HAND) {
-      const time = parseTime_(buf.display[i][0]);
-      const name = String(buf.display[i][buf.cols.name] || '').trim();
-      if (!time || !name) continue;
-      const hhmm = pad_(time.h) + ':' + pad_(time.m);
-      buf.set('BSB Fingerprint', i, fingerprint_(name, tab.ymd, hhmm));
-      buf.set('BSB Status', i, ST.POSTED);
-      buf.set('BSB Response', i, 'Marked as updated in BSB by hand.');
-      reg.set(String(buf.get('BSB Repair ID', i)), { tab: sh.getName(), name: name,
-        start: Utilities.parseDate(tab.ymd + ' ' + hhmm, tz, 'yyyy-MM-dd HH:mm') });
-      n++;
-    } else if (status === ST.REMOVE_BY_HAND) {
-      reg.set(String(buf.get('BSB Repair ID', i)), { state: 'CANCELLED' });
-      buf.set('BSB Status', i, ST.CANCELLED);
-      buf.set('BSB Response', i, 'Marked as removed in BSB by hand (was repair ' + buf.get('BSB Repair ID', i) + ').');
-      buf.set('BSB Repair ID', i, '');
-      buf.set('BSB Booking ID', i, '');
-      buf.set('BSB Fingerprint', i, '');
-      n++;
-    }
+/** Hub log: A1 last automatic run, A2 shops needing attention, then actions of all shops. */
+function hubLog_(hub, entries) {
+  const HEAD = ['When', 'Shop', 'Run', 'Action', 'Tab', 'Row', 'Customer', 'Booking ID', 'BSB answer'];
+  const sh = hub.getSheetByName(HUB_LOG_SHEET) || hub.insertSheet(HUB_LOG_SHEET);
+  const top = sh.getLastRow() >= 2 ? sh.getRange(1, 1, 2, 1).getValues() : [[''], ['']];
+  let old = [];
+  if (sh.getLastRow() > 3) old = sh.getRange(4, 1, sh.getLastRow() - 3, HEAD.length).getValues();
+  const rows = entries.slice().reverse().concat(old).slice(0, LOG_KEEP);
+  const pad = function (v) { return [v].concat(HEAD.slice(1).map(function () { return ''; })); };
+  sh.clearContents();
+  sh.getRange(1, 1, 3, HEAD.length).setValues([pad(top[0][0]), pad(top[1][0]), HEAD]);
+  if (rows.length) sh.getRange(4, 1, rows.length, HEAD.length).setValues(rows);
+}
+
+/** Hub log A1 (what the last run did) and A2 (shops needing attention). */
+function hubStatus_(hub, status, results) {
+  hubLog_(hub, []);
+  const sh = hub.getSheetByName(HUB_LOG_SHEET);
+  sh.getRange(1, 1, 1, 1).setValue(status);
+  if (results) {
+    const att = results.filter(function (r) { return r.attention; })
+      .map(function (r) { return r.shop.name + ': ' + r.attention.replace(/\n/g, ' '); });
+    sh.getRange(2, 1, 1, 1).setValue(att.length ? 'NEEDS ATTENTION: ' + att.join(' | ') : '');
   }
-  buf.flush();
-  reg.save();
-  ui.alert(n ? 'Cleared ' + n + ' row(s).' : 'No selected row says "' + ST.UPDATE_BY_HAND + '" or "' + ST.REMOVE_BY_HAND + '".');
 }
 
 // ---- Helpers --------------------------------------------------------------
@@ -1050,9 +1335,9 @@ function tabBuf_(sh) {
 }
 
 /** Day tabs: name contains M-D (e.g. "Tues 12-8"). Year = closest to today. */
-function dayTabs_(now) {
+function dayTabs_(ss, now) {
   const out = [];
-  SpreadsheetApp.getActive().getSheets().forEach(function (sh) {
+  ss.getSheets().forEach(function (sh) {
     const ymd = tabDate_(sh.getName(), now);
     if (ymd) out.push({ sheet: sh, ymd: ymd });
   });
