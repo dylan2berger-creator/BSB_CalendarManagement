@@ -212,7 +212,7 @@ function slotMap_(ss, calendarId) {
     if (!t || !String(r[3]).trim()) return;
     const e = parseTime_(r[2]);
     map[String(r[0]).trim().toUpperCase() + '|' + pad_(t.h) + ':' + pad_(t.m)] =
-      { id: String(r[3]).trim(), end: e ? pad_(e.h) + ':' + pad_(e.m) : '' };
+      { id: String(r[3]).trim(), day: String(r[0]).trim().toUpperCase(), end: e ? pad_(e.h) + ':' + pad_(e.m) : '' };
     any = true;
   });
   return any ? map : null;
@@ -540,7 +540,7 @@ function run_(mode) {
           } else if (needBooking) {
             counts.update++;
             const body = { startTime: start.toISOString(), endTime: end.toISOString(), description: desc };
-            if (slot) body.calendarPatternItemId = slot.id;
+            if (slot) { body.calendarPatternItemId = slot.id; body.dateType = slot.day; }
             jobs.update.push(Object.assign({ kind: 'update', what: coreSame ? 'details' : 'time', body: body }, base));
           }
           if (!contactSame && repairId) {
@@ -574,7 +574,8 @@ function run_(mode) {
         phone: phone, email: email, placeholder: placeholder, name: rawName, tab: tabName, row: rowNum, start: start,
         bookingInfo: { calendarId: calendarId, startTime: start.toISOString(), endTime: end.toISOString(), description: desc },
       };
-      if (slot) job.bookingInfo.calendarPatternItemId = slot.id;
+      // A managed calendar needs both the slot and its weekday (dateType).
+      if (slot) { job.bookingInfo.calendarPatternItemId = slot.id; job.bookingInfo.dateType = slot.day; }
       if (kind === 'replace') { counts.replace++; jobs.replace.push(job); continue; }
       counts.ready++;
       if (placeholder) counts.placeholder++;

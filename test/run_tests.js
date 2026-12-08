@@ -1133,6 +1133,7 @@ test('managed calendar: each booking names the slot for its weekday and time', f
   const posts = env.reqs('POST', /^\/bookings$/);
   const t8 = posts.find(function (q) { return q.body.bookingInfo.startTime === '2026-12-08T14:00:00.000Z'; });
   assert.strictEqual(t8.body.bookingInfo.calendarPatternItemId, 'slot_TUESDAY_0800');
+  assert.strictEqual(t8.body.bookingInfo.dateType, 'TUESDAY');
   const w9 = posts.find(function (q) { return q.body.bookingInfo.startTime === '2026-12-09T14:00:00.000Z'; });
   assert.strictEqual(w9.body.bookingInfo.calendarPatternItemId, 'slot_WEDNESDAY_0800');
   const f18 = posts.find(function (q) { return q.body.bookingInfo.startTime === '2026-12-18T15:30:00.000Z'; });
@@ -1143,6 +1144,7 @@ test('managed calendar: each booking names the slot for its weekday and time', f
   env.post();
   const put = env.reqs('PUT').pop();
   assert.strictEqual(put.body.calendarPatternItemId, 'slot_THURSDAY_0830');
+  assert.strictEqual(put.body.dateType, 'THURSDAY');
   assert.strictEqual(put.body.startTime, '2026-12-10T14:30:00.000Z');
   assert.strictEqual(env.ss.sheet('Thurs  12-10 ').get(3, 'BSB Status'), 'POSTED');
 });
@@ -1176,6 +1178,7 @@ test('slots loaded for a different calendar are not used', function () {
   env.post();
   const p = env.reqs('POST', /^\/bookings$/)[0];
   assert.strictEqual(p.body.bookingInfo.calendarPatternItemId, undefined);
+  assert.strictEqual(p.body.bookingInfo.dateType, undefined);
   assert.strictEqual(env.bsb.live().length, 20);
 });
 

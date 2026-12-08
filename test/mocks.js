@@ -199,11 +199,13 @@ function makeBsb(env) {
     return respond(400, { message: 'The request could not be processed due to following validation errors', errors: errors });
   }
   // Shape of the live API's answer for a managed calendar (seen 2026-12-08).
-  function checkSlot(calId, itemId) {
+  function checkSlot(calId, itemId, dateType) {
     const ids = bsb.managed[calId];
     if (!ids) return null;
     const msg = !itemId ? 'calendarPatternItemId is required for a managed calendar.'
-      : ids.indexOf(itemId) === -1 ? 'calendarPatternItemId not found.' : '';
+      : ids.indexOf(itemId) === -1 ? 'calendarPatternItemId not found.'
+      : !dateType ? 'dateType is required for a managed calendar.'
+      : itemId.indexOf('slot_' + dateType + '_') !== 0 ? 'dateType does not match the slot.' : '';
     return msg ? respond(400, { message: 'The request could not be processed due to following errors',
       error: [{ code: 'OpenAPIBadRequestError', message: msg }] }) : null;
   }
@@ -258,7 +260,7 @@ function makeBsb(env) {
       if (!bi.calendarId) errs.push({ path: 'bookingInfo.calendarId', message: 'required' });
       if (!ISO_RE.test(bi.startTime || '') || !ISO_RE.test(bi.endTime || '')) errs.push({ path: 'bookingInfo.startTime', message: 'ISO 8601' });
       if (errs.length) return v400(errs);
-      const slotErr = checkSlot(bi.calendarId, bi.calendarPatternItemId);
+      const slotErr = checkSlot(bi.calendarId, bi.calendarPatternItemId, bi.dateType);
       if (slotErr) return slotErr;
       const id = 'bk_' + (++bsb.seq);
       bsb.repairs[ri.id] = (bsb.repairs[ri.id] || 0) + 1;
@@ -282,7 +284,7 @@ function makeBsb(env) {
         if (extra.length) return v400(extra.map(function (k) { return { path: k, message: 'additional property' }; }));
         if (body.updatedAt !== b.updatedAt) return v400([{ path: 'updatedAt', message: 'stale' }]);
         if (!ISO_RE.test(body.startTime || '') || !ISO_RE.test(body.endTime || '')) return v400([{ path: 'startTime', message: 'ISO 8601' }]);
-        const slotErr = checkSlot(b.calendarId, body.calendarPatternItemId);
+        const slotErr = checkSlot(b.calendarId, body.calendarPatternItemId, body.dateType);
         if (slotErr) return slotErr;
         if (body.calendarPatternItemId) b.calendarPatternItemId = body.calendarPatternItemId;
         b.startTime = body.startTime; b.endTime = body.endTime; b.description = body.description;
