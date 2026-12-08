@@ -76,7 +76,7 @@ function wb(tab, r, c) {
   const x = sh && (sh.cells[r - 1] || [])[c - 1];
   return x ? String(x.d) : '';
 }
-const NOTES_PHONE = '+1' + wb(F18, ROW.f18_notesPhone, 5).replace(/\D/g, '').slice(-10);
+const NOTES_PHONE = wb(F18, ROW.f18_notesPhone, 5).replace(/\D/g, '').slice(-10);
 /** Move a row's cells B.. to another row (what cut + paste of B:end does). */
 function moveRow(env, fromTab, fromRow, toTab, toRow) {
   const a = env.ss.sheet(fromTab), b = env.ss.sheet(toTab);
@@ -110,7 +110,7 @@ test('sample workbook shape the other tests rely on', function () {
     assert(wb(x[0], x[1], 2).trim(), x[0] + ' row ' + x[1] + ' has a name');
   });
   assert(/^[^,]+,[^,]+$/.test(wb(T8, ROW.t8_comma, 2)), 'a "LAST, FIRST" name');
-  assert(/^\+1\d{10}$/.test(NOTES_PHONE), 'a phone in the NOTES cell');
+  assert(/^\d{10}$/.test(NOTES_PHONE), 'a phone in the NOTES cell');
   assert.strictEqual(wb(F18, ROW.f18_notesPhone, 2).trim().split(/\s+/).length, 2, 'a two-word name');
   assert.strictEqual(wb(T8, 18, 2), ' ', 'a name cell holding only a space');
 });
@@ -177,13 +177,13 @@ test('name splitting', function () {
 
 test('phone extraction: real phones match, claim numbers do not', function () {
   const ep = load().g.extractPhone_;
-  assert.strictEqual(ep('Lee Ortiz #405-555-0142'), '+14055550142');
-  assert.strictEqual(ep('405-555-0187'), '+14055550187');
-  assert.strictEqual(ep('call (405) 555-0110 after 3'), '+14055550110');
-  assert.strictEqual(ep('405.555.0123'), '+14055550123');
-  assert.strictEqual(ep('+1 405 555 0156'), '+14055550156');
-  assert.strictEqual(ep('4055550199'), '+14055550199');
-  assert.strictEqual(ep(4055550168), '+14055550168', 'number typed into a General cell');
+  assert.strictEqual(ep('Lee Ortiz #405-555-0142'), '4055550142');
+  assert.strictEqual(ep('405-555-0187'), '4055550187');
+  assert.strictEqual(ep('call (405) 555-0110 after 3'), '4055550110');
+  assert.strictEqual(ep('405.555.0123'), '4055550123');
+  assert.strictEqual(ep('+1 405 555 0156'), '4055550156');
+  assert.strictEqual(ep('4055550199'), '4055550199');
+  assert.strictEqual(ep(4055550168), '4055550168', 'number typed into a General cell');
   // claim numbers and other look-alikes, in the shapes found in shop workbooks
   // (the first two are the examples from the spec)
   ['36-0Z6N-46601', '1006-98-2692.1', 'State Farm 36-0Z9P-12301', 'Hartford PA0012345678-01',
@@ -260,9 +260,9 @@ test('master tab phones fill day-tab rows; ambiguous names are not guessed', fun
   thu.set(3, 2, "Acme's");
   thu.set(4, 2, 'Kim Park');
   env.check();
-  assert.strictEqual(tue15.get(16, 'Phone'), '+14055550142');
+  assert.strictEqual(tue15.get(16, 'Phone'), '4055550142');
   assert.strictEqual(tue15.get(16, 'BSB Status'), 'READY');
-  assert.strictEqual(thu.get(3, 'Phone'), '+14055550150');
+  assert.strictEqual(thu.get(3, 'Phone'), '4055550150');
   assert.strictEqual(thu.get(4, 'Phone'), '', 'two phones for one name: not guessed');
   assert.strictEqual(thu.get(4, 'BSB Status'), 'NEEDS PHONE OR EMAIL');
 });
@@ -460,7 +460,7 @@ test('name cleared: TO CANCEL on check, cancelled through the API, then the slot
   env.post();
   const p = env.reqs('POST', /^\/bookings$/).pop();
   assert.notStrictEqual(p.body.repairInfo.id, rid);
-  assert.deepStrictEqual(p.body.customerInfo.phoneNums[0].phoneNum, '+14055550131');
+  assert.deepStrictEqual(p.body.customerInfo.phoneNums[0].phoneNum, '4055550131');
   assert.strictEqual(tue.get(r, 'BSB Status'), 'POSTED');
 });
 
@@ -484,7 +484,7 @@ test('different name in a booked slot: old booking cancelled, new record posted'
   const p = reqs[1].body;
   assert.notStrictEqual(p.repairInfo.id, oldRid, 'new repair record, so the old customer is not renamed');
   assert.strictEqual(p.customerInfo.firstName, 'Maria');
-  assert.strictEqual(p.customerInfo.phoneNums[0].phoneNum, '+14055550122');
+  assert.strictEqual(p.customerInfo.phoneNums[0].phoneNum, '4055550122');
   assert.strictEqual(p.bookingInfo.startTime, '2026-12-09T14:00:00.000Z');
   assert.strictEqual(wed.get(r, 'BSB Status'), 'POSTED');
   assert.notStrictEqual(wed.get(r, 'BSB Booking ID'), oldBid);
@@ -883,7 +883,7 @@ test('phone added after sending: contact updated on the repair record, no new bo
   const reqs = env.bsb.requests.slice(n);
   assert.deepStrictEqual(reqs.map(function (q) { return q.method + ' ' + q.path; }), ['POST /v0.1/repair']);
   assert.strictEqual(reqs[0].body.repairInfo.id, rid);
-  assert.deepStrictEqual(reqs[0].body.customerInfo.phoneNums, [{ phoneNum: '+14055550190', phoneNumExtension: '', type: 'CP' }]);
+  assert.deepStrictEqual(reqs[0].body.customerInfo.phoneNums, [{ phoneNum: '4055550190', phoneNumExtension: '', type: 'CP' }]);
   assert.strictEqual(tue.get(ROW.t8_0800, 'BSB Status'), 'POSTED');
   assert.strictEqual(Object.keys(env.bsb.bookings).length, 20);
   const m = env.bsb.requests.length;

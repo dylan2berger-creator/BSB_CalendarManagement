@@ -231,7 +231,7 @@ function makeBsb(env) {
       if (!Array.isArray(ci.emails)) errs.push({ path: 'customerInfo.emails', message: 'required' });
       if (!((ci.phoneNums || []).length || (ci.emails || []).length)) errs.push({ path: 'customerInfo', message: 'phone or email required' });
       (ci.phoneNums || []).forEach(function (p) {
-        if (!/^\+1\d{10}$/.test(p.phoneNum) || p.type !== 'CP' || p.phoneNumExtension === undefined) errs.push({ path: 'customerInfo.phoneNums', message: 'bad phone' });
+        if ((String(p.phoneNum).length > 11 || !/^\d{10}$/.test(p.phoneNum)) || p.type !== 'CP' || p.phoneNumExtension === undefined) errs.push({ path: 'customerInfo.phoneNums', message: 'bad phone' });
       });
       (ci.emails || []).forEach(function (e) { if (e.type !== 'EM' || !/@/.test(e.email)) errs.push({ path: 'customerInfo.emails', message: 'bad email' }); });
       const allowedCi = ['firstName', 'lastName', 'phoneNums', 'emails', 'address', 'companyName', 'externalSmsConsent'];

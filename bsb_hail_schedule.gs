@@ -1104,7 +1104,8 @@ const PHONE_RE = /(?<![A-Za-z0-9])(?:\+?1[\s.-]?)?\(?([2-9]\d{2})\)?[\s.-]?([2-9
 /** First US phone in the text as E.164 (+1XXXXXXXXXX), or ''. */
 function extractPhone_(v) {
   const m = String(v === undefined || v === null ? '' : v).match(PHONE_RE);
-  return m ? '+1' + m[1] + m[2] + m[3] : '';
+  // 10 digits, no +1: BSB rejects phoneNum over 11 characters ("+1..." is 12).
+  return m ? m[1] + m[2] + m[3] : '';
 }
 
 function cleanName_(v) {
