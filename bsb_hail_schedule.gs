@@ -50,6 +50,9 @@ const BASE_URLS = {
   PROD_CA: 'https://ca-central-1.api.bodyshopbooster.com/open-api/v1',
 };
 
+/** For the Node service (service/), which cannot read a top-level const. */
+function baseUrls_() { return BASE_URLS; }
+
 const SLOT_MINUTES = 30;                  // length of each booking (unless the calendar's slot says otherwise)
 const DESCRIPTION_PREFIX = 'Hail estimate';
 const CANCEL_NOTE = 'Removed from the hail schedule sheet';
@@ -650,7 +653,7 @@ function notify_(hub, results) {
  * One shop. mode: 'check' (mark rows, send nothing), 'send' (a person already
  * confirmed the counts; opts.maxTotal: skip if there are now more changes) or
  * 'auto' (large cancellations held). shop: {name, ss, key, env, calendarId,
- * slots}. Shows no dialog; returns
+ * slots, base (optional API address, else BASE_URLS[env])}. Shows no dialog; returns
  * {counts, total, warnings, attention, summary, oneLine, doneMsg, log}.
  */
 function run_(mode, shop, opts) {
@@ -918,7 +921,7 @@ function run_(mode, shop, opts) {
   if (auto && destructive > AUTO_MAX_CANCELS) {
     counts.held = destructive;
     heldNote = destructive + ' cancellation(s) are waiting for a person to confirm (more than ' + AUTO_MAX_CANCELS +
-      ' at once). Check the day tabs, then use BSB > Send to BSB in the hub.';
+      ' at once). Check the day tabs, then send the shop\'s changes by hand (BSB > Send to BSB in the hub, or the "Send one shop" run of the service).';
     jobs.cancel.concat(jobs.replace).forEach(function (j) { logRow('HELD', j.tab, j.row, j.name, j.bookingId, 'Cancellation waiting for confirmation'); });
     jobs.orphan.forEach(function (j) { logRow('HELD', j.tab, '', j.name, j.bookingId, 'Row deleted; cancellation waiting for confirmation'); });
     jobs.cancel = []; jobs.replace = []; jobs.orphan = [];
@@ -928,7 +931,7 @@ function run_(mode, shop, opts) {
     jobs.cancel.length + jobs.orphan.length;
   if (!total) {
     reg.save();
-    if (auto) writeLog_(ss, log, 'Automatic sync ' + now.toISOString() + ': nothing to send. ' + oneLine_(counts, warnings), heldNote);
+    if (auto) writeLog_(ss, log, 'Automatic sync ' + now.toISOString() + ': nothing to send. ' + oneLine_(counts, warnings), result().attention);
     return result({ doneMsg: 'Nothing to send.' });
   }
   if (opts.maxTotal !== undefined && total > opts.maxTotal) {
@@ -937,7 +940,7 @@ function run_(mode, shop, opts) {
       ' confirmed). Send again to review them.' });
   }
 
-  const api = apiClient_(key, BASE_URLS[shop.env], t0, bufs);
+  const api = apiClient_(key, shop.base || BASE_URLS[shop.env], t0, bufs);
   const stamp = function (j) { if (j.buf) j.buf.set('BSB Posted At', j.i, now_()); };
   const fail = function (j, r, action) {
     const msg = r.code ? 'ERROR ' + r.code + ': ' + r.body : 'ERROR: ' + r.body;

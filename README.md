@@ -1,9 +1,9 @@
 # Hail schedule → BodyShop Booster
 
-Each shop's hail schedule workbook keeps that shop's BodyShop Booster (BSB) calendar up to date, so BSB doesn't offer customers a slot that is already booked. One central **hub** spreadsheet does the work for every shop. The shop workbooks need no script.
+Each shop's hail schedule workbook keeps that shop's BodyShop Booster (BSB) calendar up to date, so BSB doesn't offer customers a slot that is already booked. A small program (the **sync**) runs every 10 minutes on GitHub Actions, reads every shop's workbook, and sends BSB the new, changed and cancelled appointments. The shop workbooks need no script, and no Gmail or Google Workspace account runs anything: the sync signs in to Google Sheets as a *service account*, a robot identity that only sees the workbooks shared with it.
 
 - **Schedulers**: read [For shop schedulers](#for-shop-schedulers).
-- **Whoever runs the hub**: read [Running the hub](#running-the-hub).
+- **Whoever runs the sync**: read [Running the sync](#running-the-sync).
 
 ---
 
@@ -31,7 +31,7 @@ To reschedule, either move the row, or write "rescheduled" in the old row's NOTE
 
 **Don't** copy a row or duplicate a day tab that has already been sent without clearing its BSB columns. The script refuses to send rows that share a BSB Repair ID until the copy is cleared. A day tab must keep a date in its name ("12-14 Mon"); if a tab is renamed without one, its bookings stop updating.
 
-If more than 5 bookings would be cancelled at once (for example a day tab was deleted by mistake), nothing is cancelled until whoever runs the hub confirms it.
+If more than 5 bookings would be cancelled at once (for example a day tab was deleted by mistake), nothing is cancelled until whoever runs the sync confirms it.
 
 ### What the BSB Status column means
 
@@ -49,13 +49,71 @@ If more than 5 bookings would be cancelled at once (for example a day tab was de
 | REMOVE IN BSB BY HAND | Deleted, but the script can't cancel it (same reason). | Cancel it in BSB yourself, then type **FIXED** in BSB Status. |
 | PAST | The time slot has passed. Not sent. | Nothing. |
 | BAD TIME | The time in column A can't be read. | Fix it (e.g. "9:30 AM"). |
-| ERROR 400 / 401 / 500 | BSB refused it. The reason is in BSB Response. | Tell whoever runs the hub. It's retried on the next sync. |
+| ERROR 400 / 401 / 500 | BSB refused it. The reason is in BSB Response. | Tell whoever runs the sync. It's retried on the next sync. |
 
 The **BSB Sync Log** tab lists every booking added, moved, updated or cancelled, newest first.
 
 ---
 
-## Running the hub
+## Running the sync
+
+### One-time setup
+
+1. **Create a Google Cloud project and a service account.** Any Google account can do this at [console.cloud.google.com](https://console.cloud.google.com); nothing runs under that account and it costs nothing. Add a second person as project Owner (*IAM & Admin → IAM → Grant access*) so the project isn't tied to one person.
+   - *APIs & Services → Library*: enable the **Google Sheets API**.
+   - *IAM & Admin → Service accounts → Create service account*, e.g. `bsb-sync`. It needs no roles.
+   - Open it, *Keys → Add key → Create new key → JSON*. A file downloads. Treat it like a password: it goes into a GitHub secret (step 5) and nowhere else.
+2. **Share each shop workbook with the service account** as **Editor**. Its address is in the key file as `client_email` (like `bsb-sync@your-project.iam.gserviceaccount.com`). If the workbooks belong to a company Google domain that blocks sharing outside the domain, the domain admin has to allow this address.
+3. **Get each shop's BSB API key** from that shop's BSB location (*Admin → Integrations → Open API*, type "Inbound matching"). A key works only in the BSB environment and region it was made in.
+4. **Write the shop list**, one entry per shop:
+
+   ```json
+   {
+     "shops": [
+       { "name": "Yukon Ranchwood", "workbook": "https://docs.google.com/spreadsheets/d/…/edit",
+         "env": "PROD", "calendarId": "", "on": false }
+     ]
+   }
+   ```
+
+   `env` is `PROD` (US), `PROD_CA` (Canada), or `STAGING` / `STAGING_CA` for BSB's test system. Leave `calendarId` empty and `on` false for now. This repository is public, so keep the list in the `BSB_SHOPS_JSON` secret (next step) rather than committing it as `config/shops.json`: the workbook links shouldn't be public.
+5. **Add the secrets**: GitHub repo → *Settings → Secrets and variables → Actions → New repository secret*:
+
+   | Secret | Value |
+   |---|---|
+   | `GOOGLE_SERVICE_ACCOUNT_JSON` | The whole key file from step 1 |
+   | `BSB_API_KEYS` | `{"Yukon Ranchwood": "<key>", "Mustang": "<key>", …}`, names exactly as in the shop list |
+   | `BSB_SHOPS_JSON` | The shop list from step 4 |
+   | `ALERT_WEBHOOK_URL` | Optional, but without it nobody hears about problems. A Slack or Google Chat incoming-webhook address; the sync posts `{"text": "…"}` to it. |
+
+6. **Find each calendar ID**: *Actions → BSB sync → Run workflow*, action **calendars**, shop name. The run's log lists the shop's BSB calendars. Put the right ID in the shop's `calendarId` and update the `BSB_SHOPS_JSON` secret. A 401 means the key doesn't match `env`.
+7. **Calendars with time slots** ("managed" calendars; bookings fail with "calendarPatternItemId is required"): in BSB, open the calendar with the browser's developer tools on the **Network** tab (F12), click the **calendarPatterns** request, copy its **Response**, and save it in this repo as `config/slots/<calendarId>.json` (or run `node service/sync.js slots FILE`, which checks it and saves it there). Commit it. It holds the slot times and IDs, no customer data. Do it again whenever the calendar's slots are changed in BSB (BSB gives the slots new IDs).
+8. **Check, then send, one shop at a time**: run the workflow with action **check** (no shop: all shops). It adds the Phone, Email and BSB columns to each workbook's day tabs, marks the rows, and sends nothing. The log shows each shop's count. Then run action **send** with the shop name and that count in **confirm**. If the sheet changed in between and the count no longer matches, nothing is sent.
+9. **Turn shops on**: set `"on": true` in `BSB_SHOPS_JSON`. Scheduled runs (every 10 minutes) sync every shop that is on. Schedules run only from the default branch, so the workflow must be on `main`.
+
+Each workbook's time zone (*File → Settings*) must be the shop's own (Arizona: "Phoenix").
+
+### Day to day
+
+- **Problems arrive at the alert webhook**, once each: errors from BSB, a workbook the sync can't open, cancellations held, rows with no BSB slot, bookings to fix by hand. The same problem isn't reported again until it clears and comes back.
+- **The Actions tab** shows every run. Each run has a table with each shop's counts. Logs on a public repository can be read by anyone, so they hold counts only, never customer names; the details are in the alert and in each workbook's **BSB Sync Log** tab.
+- **Held cancellations**: check the shop's day tabs and undo the mistake if it was one. Then run **check** for that shop and **send** with its count to confirm the rest.
+- **Adding a shop**: share its workbook, add its key to `BSB_API_KEYS` and an entry to `BSB_SHOPS_JSON`, find its calendar ID, save its slots if needed, check, send, turn it on.
+- **Shop workbooks that still have the old script** (Extensions → Apps Script): delete that script and its automatic sync, or the shop is synced twice.
+
+### Limits and things to know
+
+- **GitHub starts scheduled runs late** when it is busy, sometimes by 10 minutes or more, and now and then skips one. The calendar is brought up to date "every 10 minutes or so", not on the minute.
+- **On a public repository, GitHub turns schedules off after 60 days without a commit** to the repository. It emails the repository's admins first. Turn it back on with *Actions → BSB sync → Enable workflow*.
+- **On a private repository, runs use GitHub Actions minutes.** Each run is billed as at least one minute, so every 10 minutes is about 4,300 minutes a month. That is more than the 2,000 minutes included in GitHub's Free plan; check what your plan includes.
+- A run handles shops one after another and stops starting new ones after about 3½ minutes; shops not reached go first on the next run. Only one run happens at a time.
+- **Running it somewhere else**: any machine or scheduler with Node 18 or later can run `node service/sync.js auto` every 10 minutes with the same settings as environment variables (`BSB_SHOPS_JSON` or a `config/shops.json` file, `BSB_API_KEYS`, `GOOGLE_SERVICE_ACCOUNT_JSON` or `GOOGLE_APPLICATION_CREDENTIALS` with a path to the key file, `ALERT_WEBHOOK_URL`). Keep the `.bsb-state.json` file it writes between runs; it remembers which problems were already reported. Run `node service/sync.js` with no command for the other commands.
+
+---
+
+## Alternative: the Apps Script hub
+
+The same sync can run inside a Google Sheet instead of on GitHub. It needs a shared Google Workspace account to own it, and it runs into Google's daily limits (see [Limits](#limits)). The service is the recommended setup.
 
 ### One-time setup
 
@@ -94,8 +152,8 @@ If a shop workbook still has the old single-shop script in it (Extensions → Ap
 
 ### Limits
 
-A run handles shops one after another and stops starting new ones after about 3½ minutes (Apps Script stops any run at 6). Shops not reached go first on the next run. Ten shops fit comfortably. Google caps a Workspace account at 6 hours of automatic runs a day; ten shops every 10 minutes use a fraction of that.
+A run handles shops one after another and stops starting new ones after about 3½ minutes (Apps Script stops any run at 6). Shops not reached go first on the next run. Google caps automatic runs at 90 minutes a day for a personal Gmail account and 6 hours for a Workspace account. Ten shops every 10 minutes is 144 runs a day; at an estimated 1 to 1½ minutes a run (not measured) that is 2½ to 3½ hours, over the Gmail cap and about half the Workspace cap. Use this only if the service above is not an option.
 
 ---
 
-For whoever maintains the script: the code is `bsb_hail_schedule.gs`, tests and how to run them are in `test/README.md`, and the BSB API spec the script was built against is in `docs/`. Each shop workbook has a hidden **BSB Registry** tab listing every booking the script made there; it is how deleted rows and tabs are found. Don't edit or delete it.
+For whoever maintains the code: the sync logic is `bsb_hail_schedule.gs`. The service in `service/` runs that same file in Node: `service/model.js` stands in for a Google Sheet, `service/google.js` reads and writes it through the Sheets API, and `service/host.js` provides the Apps Script services the logic uses. Tests and how to run them are in `test/README.md`, and the BSB API spec the code was built against is in `docs/`. Each shop workbook has a hidden **BSB Registry** tab listing every booking the sync made there; it is how deleted rows and tabs are found. Don't edit or delete it.

@@ -1,0 +1,70 @@
+# Keeps each shop's BSB calendar in step with its hail schedule workbook.
+# Setup: README.md, "Running the service on GitHub Actions".
+name: BSB sync
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'    # GitHub may start scheduled runs late under load
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'check = count changes, send nothing. send = send one shop (needs shop and confirm). calendars = list a shop''s BSB calendars. auto = a normal scheduled run.'
+        type: choice
+        options: [check, send, calendars, auto]
+        default: check
+      shop:
+        description: 'Shop name, as in the shop list (send and calendars need it; check without it checks every shop that is on)'
+        type: string
+        required: false
+      confirm:
+        description: 'send only: the count "check" reported for that shop'
+        type: string
+        required: false
+
+# One run at a time: a send and a scheduled run never touch a workbook together.
+concurrency:
+  group: bsb-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Remembers which problems were already alerted, so each is reported once.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .bsb-state.json
+          key: bsb-state-${{ github.run_id }}
+          restore-keys: bsb-state-
+
+      - name: Sync
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          BSB_API_KEYS: ${{ secrets.BSB_API_KEYS }}
+          BSB_SHOPS_JSON: ${{ secrets.BSB_SHOPS_JSON }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          BSB_STATE_FILE: .bsb-state.json
+          ACTION: ${{ inputs.action || 'auto' }}
+          SHOP: ${{ inputs.shop }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -- "$ACTION"
+          if [ -n "$SHOP" ]; then set -- "$@" --shop "$SHOP"; fi
+          if [ "$ACTION" = send ]; then set -- "$@" --confirm "$CONFIRM"; fi
+          node service/sync.js "$@"
+
+      - uses: actions/cache/save@v4
+        if: always() && (inputs.action || 'auto') != 'check' && (inputs.action || 'auto') != 'calendars'
+        with:
+          path: .bsb-state.json
+          key: bsb-state-${{ github.run_id }}

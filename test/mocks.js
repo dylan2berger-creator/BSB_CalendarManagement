@@ -406,4 +406,4 @@ function makeEnv(sheets, opts) {
   return env;
 }
 
-module.exports = { makeEnv: makeEnv, zoned: zoned };
+module.exports = { makeEnv: makeEnv, makeBsb: makeBsb, zoned: zoned };

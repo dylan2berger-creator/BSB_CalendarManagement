@@ -1,0 +1,11 @@
+{
+  "shops": [
+    {
+      "name": "Yukon Ranchwood",
+      "workbook": "https://docs.google.com/spreadsheets/d/PASTE-THE-WORKBOOK-ID/edit",
+      "env": "PROD",
+      "calendarId": "PASTE-FROM-node service/sync.js calendars",
+      "on": false
+    }
+  ]
+}

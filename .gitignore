@@ -8,3 +8,7 @@ node_modules/
 # Per-person clasp settings (copy .clasp.json.example)
 .clasp.json
 .clasprc.json
+
+# Service: shop list (may be kept in the BSB_SHOPS_JSON secret instead) and run state
+config/shops.json
+.bsb-state.json
