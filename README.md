@@ -8,6 +8,7 @@ This sheet can send its hail-estimate appointments to your shop's BodyShop Boost
 2. **File → Settings**: make sure the time zone is your shop's (Oklahoma: Central Time; Arizona: "Phoenix", not Mountain Time). A wrong time zone puts every booking at the wrong hour in BSB.
 3. **BSB → Prepare day tabs**. This adds columns to the right of each day tab: Phone, Email, BSB Status, BSB Repair ID, BSB Booking ID, BSB Response, BSB Posted At, plus one hidden column. Don't rename them. You can move them.
 4. **BSB → Set API key**. Paste the key your BSB admin created under *Admin → Integrations → Open API* (type "Inbound matching"). It's stored out of sight, not in any cell.
+   The script talks to BSB's test system until whoever maintains it sets `ENV` at the top of the script: `PROD` for a US BSB account, `PROD_CA` for a Canadian one. The key only works with the matching setting; a mismatch shows up as 401 in the next step.
 5. **BSB → List calendars**. A "BSB Calendars" tab appears with each calendar's name and ID. Copy the ID of the calendar for hail estimates.
 6. **BSB → Set calendar ID**. Paste that ID.
 7. Optional, recommended when several people edit the sheet: **BSB → Turn on automatic sync**. See below.

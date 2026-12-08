@@ -40,11 +40,16 @@
 
 // ---- Config ---------------------------------------------------------------
 
-const ENV = 'STAGING'; // 'STAGING' (needs a sandbox key from BSB) or 'PROD'
+// 'STAGING' or 'PROD' (US), 'STAGING_CA' or 'PROD_CA' (Canada). BSB keys only
+// work in the environment AND region of the BSB account that created them
+// (a Canadian account's key gets 401 from the US address, and the reverse).
+const ENV = 'STAGING';
 
 const BASE_URLS = {
   STAGING: 'https://stg.us-east-1.api.bodyshopbooster.com/open-api/v1',
   PROD: 'https://us-east-1.api.bodyshopbooster.com/open-api/v1',
+  STAGING_CA: 'https://stg.ca-central-1.api.bodyshopbooster.com/open-api/v1',
+  PROD_CA: 'https://ca-central-1.api.bodyshopbooster.com/open-api/v1',
 };
 
 const SLOT_MINUTES = 30;                  // length of each booking
@@ -209,7 +214,10 @@ function listCalendars() {
     list.forEach(function (c) { rows.push([c.name || '', c.id || '', c.description || '']); });
     if (rows.length === 1) rows.push(['(BSB returned no calendars)', '', '']);
   } else {
-    rows = [['HTTP code', 'BSB response', ''], [code, body.substring(0, 5000), '']];
+    rows = [['HTTP code', 'BSB response', 'Address used (ENV = ' + ENV + ')'],
+            [code, body.substring(0, 5000), BASE_URLS[ENV] + '/calendars']];
+    if (code === 401) rows.push(['', 'BSB did not accept the API key. The key must come from the same BSB ' +
+      'environment (staging or production) and region (US or Canada) as ENV at the top of the script.', '']);
   }
   sh.getRange(1, 2, rows.length, 1).setNumberFormat('@'); // keep IDs as text
   sh.getRange(1, 1, rows.length, 3).setValues(rows);

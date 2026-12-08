@@ -657,6 +657,9 @@ test('list calendars writes name, ID and description columns', function () {
   env.g.listCalendars();
   assert.strictEqual(sh.val(2, 1), 401);
   assert(/Unauthorized/.test(sh.val(2, 2)));
+  assert(/\/open-api\/v1\/calendars$/.test(sh.val(2, 3)), 'shows the address used');
+  assert(/region/.test(sh.val(3, 2)), '401 hint about environment and region');
+  assert(!/wrong/.test(JSON.stringify([sh.val(1, 3), sh.val(2, 3), sh.val(3, 2)])), 'no key on the sheet');
   assert(/BSB answered 401/.test(lastAlert(env)));
 });
 
